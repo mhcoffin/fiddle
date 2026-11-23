@@ -21,12 +21,15 @@ A run ID like `basic-rhythm-20261021-143200` names a score test run: use the
 
 ## Code review (every commit)
 
-Opus is the main engineer; **every commit is reviewed by GPT-6.1 Sol (high)
-before it lands on `main`.** After the build and tests pass, stage the commit's
-files explicitly, get the staged diff reviewed, fix or rebut the findings, stamp
-it and commit: `.claude/skills/sol-review/SKILL.md`. The git hook
-`.githooks/prepare-commit-msg` refuses an agent's commit whose content doesn't
-match the stamp (your own terminal commits pass).
+Every commit is reviewed by a different model before it lands on `main`:
+when **Opus 5.5** is the top-level agent, **Gemini 4 Neon (high)** reviews its
+commits; when **Neon** is the top-level agent, **Opus 5.5 (high)** reviews
+them. After the build and tests pass, stage the commit's files explicitly, get
+the staged diff reviewed, fix or rebut the findings, stamp it and commit:
+`.claude/skills/commit-review/SKILL.md`. The git hook
+`.githooks/prepare-commit-msg` refuses an agent's commit (Claude Code or
+Antigravity) whose content doesn't match the stamp (your own terminal commits
+pass).
 
 ---
 
