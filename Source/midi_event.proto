@@ -240,4 +240,14 @@ message Note {
     // 3 = off-beat.  Lower values = higher prominence; new subdivision
     // levels can be added above 3 without breaking existing logic.
     uint32 beat_prominence = 23;
+
+    // Transient per-note dynamic level adjustments written by Lua MIDI FX
+    // scripts before PinnedDynamics::apply() converts dynamic levels to
+    // velocity / CC1.
+    //   has_beat_stress_override / beat_stress_delta: replaces the layer's
+    //     default beat-stress delta for this note (in Dorico dynamic levels).
+    //   dynamic_delta: additive dynamic-level offset (in Dorico dynamic levels).
+    bool has_beat_stress_override = 24;
+    double beat_stress_delta = 25;
+    double dynamic_delta = 26;
 }

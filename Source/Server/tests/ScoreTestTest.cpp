@@ -29,14 +29,14 @@ juce::var loadExpected(const juce::String &id) {
 std::shared_ptr<const BridgeMapDocument> bridgeFor(const juce::String &instrument) {
   static std::map<BridgeSection, std::shared_ptr<const BridgeMapDocument>> cache;
   static const std::map<BridgeSection, const char *> paths{
-      {BridgeSection::Strings, "experiments/orchestral-strings-bridge/r5/Fiddle-Orchestral-Strings-r5.doricolib"},
-      {BridgeSection::Woodwinds, "experiments/orchestral-winds-bridge/woodwinds-r3/Fiddle-Orchestral-Woodwinds-r3.doricolib"},
-      {BridgeSection::Brass, "experiments/orchestral-winds-bridge/brass-r3/Fiddle-Orchestral-Brass-r3.doricolib"},
+      {BridgeSection::Strings, "experiments/orchestral-strings-bridge/r6/Fiddle-Orchestral-Strings-r6.doricolib"},
+      {BridgeSection::Woodwinds, "experiments/orchestral-winds-bridge/woodwinds-r4/Fiddle-Orchestral-Woodwinds-r4.doricolib"},
+      {BridgeSection::Brass, "experiments/orchestral-winds-bridge/brass-r4/Fiddle-Orchestral-Brass-r4.doricolib"},
       {BridgeSection::PitchedPercussion,
-       "experiments/orchestral-percussion-bridge/pitched-percussion-r2/Fiddle-Orchestral-PitchedPercussion-r2.doricolib"},
+       "experiments/orchestral-percussion-bridge/pitched-percussion-r3/Fiddle-Orchestral-PitchedPercussion-r3.doricolib"},
       {BridgeSection::UnpitchedPercussion,
-       "experiments/unpitched-percussion-bridge/unpitched-percussion-r4/Fiddle-Orchestral-UnpitchedPercussion-r4.doricolib"},
-      {BridgeSection::Fretted, "experiments/fretted-bridge/fretted-r1/Fiddle-Fretted-r1.doricolib"}};
+       "experiments/unpitched-percussion-bridge/unpitched-percussion-r5/Fiddle-Orchestral-UnpitchedPercussion-r5.doricolib"},
+      {BridgeSection::Fretted, "experiments/fretted-bridge/fretted-r2/Fiddle-Fretted-r2.doricolib"}};
   const auto section = bridgeSectionForInstrument(instrument);
   CHECK(paths.count(section));
   auto &doc = cache[section];

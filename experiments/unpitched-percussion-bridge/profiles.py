@@ -298,4 +298,16 @@ UNPITCHED_R4 = SimpleNamespace(**{
         INSTRUMENTS=INSTRUMENTS_R4, CODES=CODES, FOR_SINGLE_INSTRUMENT=True),
 })
 
-REVISIONS = [UNPITCHED_R2, UNPITCHED_R3, UNPITCHED_R4]
+# r4 is frozen. r5 pins Dorico's four beat-stress options to 0 so Fiddle owns
+# beat emphasis per layer. Conduits, values and instruments are r4's.
+UNPITCHED_R5 = SimpleNamespace(**{
+    **vars(UNPITCHED_R4), "REVISION": 5, "PINNED_BEAT_STRESS": True,
+    "NAME": "Fiddle Bridge - Orchestral Unpitched Percussion r5 (host test)",
+    "ENTITY_ID": "xmap.user.Fiddle.OrchestralUnpitchedPercussion.r5",
+    "PERCUSSION": SimpleNamespace(
+        ENTITY_ID="drumkitmap.user.Fiddle.OrchestralUnpitchedPercussion.r5",
+        NAME="Fiddle Bridge - Orchestral Unpitched Percussion r5 (host test)",
+        INSTRUMENTS=INSTRUMENTS_R4, CODES=CODES, FOR_SINGLE_INSTRUMENT=True),
+})
+
+REVISIONS = [UNPITCHED_R2, UNPITCHED_R3, UNPITCHED_R4, UNPITCHED_R5]

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -48,10 +49,27 @@ public:
   static constexpr int kProminenceWeak    = 2;  // subdivision (note 71, etc.)
   static constexpr int kProminenceOffBeat = 3;  // not near any click
 
-  /// Snap tolerance in samples. A note whose start_sample falls within
-  /// ±kBeatSnapSamples of a beat is assigned that beat's prominence.
-  /// ~50 ms at 44100 Hz — generous enough for metronome offset + jitter.
-  static constexpr uint64_t kBeatSnapSamples = 2205;
+  /// Snap tolerance bounds in seconds. A note whose start_sample falls within
+  /// ±beatSnapSamples() of a beat is assigned that beat's prominence.
+  /// Capped at 25 ms (and 15% of a beat at fast tempos, floor 5 ms) so fast
+  /// subdivisions are not misclassified as on-beat while humanized notes still
+  /// snap reliably across sample rates.
+  static constexpr double kMaxBeatSnapSec = 0.025;
+  static constexpr double kMinBeatSnapSec = 0.005;
+  static constexpr double kBeatSnapFraction = 0.15;
+  static constexpr double kMinBeatIntervalSec = 0.050;
+
+  /// Current snap window in samples for the configured sample rate and tempo.
+  uint64_t beatSnapSamples() const {
+    const double sr = sampleRate_.load(std::memory_order_relaxed);
+    double snapSec = kMaxBeatSnapSec;
+    const double bpm = currentBpm_.load(std::memory_order_relaxed);
+    if (bpm > 0.0) {
+      const double beatSec = 60.0 / bpm;
+      snapSec = std::clamp(beatSec * kBeatSnapFraction, kMinBeatSnapSec, kMaxBeatSnapSec);
+    }
+    return static_cast<uint64_t>(std::llround(snapSec * sr));
+  }
 
   // ── Feed data ────────────────────────────────────────────────────────────
 
@@ -62,10 +80,13 @@ public:
    */
   void onBeat(int noteNumber, uint64_t samplePos) {
     bool isDownbeat = (noteNumber == downbeatNote);
+    const double sr = sampleRate_.load(std::memory_order_relaxed);
+    const uint64_t minBeatSamples =
+        static_cast<uint64_t>(std::llround(kMinBeatIntervalSec * sr));
 
-    // Reject events that are too close together (< 50 ms at 44100).
+    // Reject events that are too close together (< 50 ms at sampleRate_).
     if (prevBeatSample_ > 0 && samplePos <= prevBeatSample_) return;
-    if (prevBeatSample_ > 0 && (samplePos - prevBeatSample_) < kMinBeatSamples)
+    if (prevBeatSample_ > 0 && (samplePos - prevBeatSample_) < minBeatSamples)
       return;
 
     ++beatCount_;
@@ -90,26 +111,15 @@ public:
       lastDownbeatBeatNum_ = beatCount_;
     }
 
-    // std::cerr << "[Metronome] Beat #" << beatCount_
-    //           << " note=" << noteNumber
-    //           << " sample=" << samplePos
-    //           << (isDownbeat ? " (DOWNBEAT)" : "")
-    //           << std::endl;
-
     // Need a previous beat to compute BPM
     if (prevBeatSample_ > 0) {
       uint64_t delta = samplePos - prevBeatSample_;
-      double deltaSec = static_cast<double>(delta) / sampleRate_;
+      double deltaSec = static_cast<double>(delta) / sr;
       double instantBpm = 60.0 / deltaSec;
       int roundedBpm = static_cast<int>(std::round(instantBpm));
 
       // Update the live BPM
       currentBpm_.store(instantBpm, std::memory_order_relaxed);
-
-      // std::cerr << "[Metronome] BPM=" << instantBpm
-      //           << " rounded=" << roundedBpm
-      //           << " prev_rounded=" << lastEmittedRoundedBpm_
-      //           << std::endl;
 
       // Skip the first interval after reset.  Dorico frequently
       // shortens the initial beat on playback start, producing a
@@ -124,10 +134,6 @@ public:
 
         int tsNum = currentTsNum_.load(std::memory_order_relaxed);
         int tsDen = currentTsDen_.load(std::memory_order_relaxed);
-
-        // std::cerr << "[Metronome] Tempo change: " << roundedBpm
-        //           << " BPM, " << tsNum << "/" << tsDen
-        //           << " at sample " << prevBeatSample_ << std::endl;
 
         if (onTempoChanged) {
           // Place the marker at the START of this interval
@@ -185,9 +191,10 @@ public:
   /// Total beats received (monotonically increasing).
   uint64_t getBeatCount() const { return beatCount_; }
 
-  /// Set the sample rate for BPM computation (default 44100).
+  /// Set the sample rate for BPM and snap-window computation (default 44100).
   void setSampleRate(double sr) {
-    if (sr > 0.0) sampleRate_ = sr;
+    if (sr > 0.0)
+      sampleRate_.store(sr, std::memory_order_relaxed);
   }
 
   /// Reset all state (e.g. on transport stop).
@@ -203,7 +210,7 @@ public:
 
   /**
    * Return the rhythmic prominence for a given sample position by finding
-   * the nearest beat in the history within ±kBeatSnapSamples.
+   * the nearest beat in the history within ±beatSnapSamples().
    *
    * @return 0 = strong (downbeat), 1 = medium, 2 = weak, 3 = off-beat.
    */
@@ -225,27 +232,23 @@ public:
       }
     }
 
-    if (bestDist > kBeatSnapSamples)
+    if (bestDist > beatSnapSamples())
       return kProminenceOffBeat;
 
     // Map Dorico note numbers to prominence levels
-    if (bestNote == 83) return kProminenceStrong;
-    if (bestNote == 79) return kProminenceMedium;
+    if (bestNote == downbeatNote) return kProminenceStrong;
+    if (bestNote == otherBeatNote) return kProminenceMedium;
     return kProminenceWeak; // note 71 or any other subdivision
   }
 
 private:
-  /// Minimum inter-beat interval in samples (prevents double-triggers).
-  /// ~50 ms at 44100 Hz.
-  static constexpr uint64_t kMinBeatSamples = 2205;
-
   /// Beat history ring buffer for prominence lookups.
   static constexpr size_t kBeatHistorySize = 256;
   std::array<BeatRecord, kBeatHistorySize> beatHistory_{};
   size_t beatHistoryHead_ = 0;
   size_t beatHistoryCount_ = 0;
 
-  double sampleRate_ = 44100.0;
+  std::atomic<double> sampleRate_{44100.0};
 
   uint64_t beatCount_ = 0;
   uint64_t prevBeatSample_ = 0;

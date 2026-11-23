@@ -192,6 +192,80 @@ void writtenDurations() {
   tracker.processEvent(key(72, 90));
   CHECK(notes.size() == 1);
   CHECK(notes[0].notation_dimensions().at(kPinnedPlaybackDimension) == 1.0f);
+  CHECK(!notes[0].notation_dimensions().count(kPinnedBeatStressDimension));
+  CHECK(!notes[0].notation_dimensions().count(kUnpitchedBridgeDimension));
+  CHECK(!doc->compiled->pinnedBeatStress);
+
+  // r6 adds the 4 beat-stress options pinned to 0 (19 overrides total).
+  const auto r6Source = fixture("experiments/orchestral-strings-bridge/r6/Fiddle-Orchestral-Strings-r6.doricolib");
+  const auto r6 = BridgeMapDocument::compile(r6Source, error);
+  if (!r6) throw std::runtime_error(error.toStdString());
+  CHECK(r6->schema == 2 && r6->compiled->pinnedPlayback && r6->compiled->pinnedBeatStress);
+  CHECK(r6->semanticHash != doc->semanticHash);
+
+  const auto editedR6 = [&](const std::function<void(juce::XmlElement &)> &change) {
+    auto root = juce::parseXML(r6Source);
+    auto *map = root->getChildByName("expressionMapDefinitions")->getChildByName("entities")->getFirstChildElement();
+    change(*map->getChildByName("playbackOptionsOverrides"));
+    return BridgeMapDocument::compile(root->toString(), error);
+  };
+  // Reordering r6's 19 rows keeps the semantic hash.
+  const auto r6Reordered = editedR6([](juce::XmlElement &o) {
+    auto *last = o.getChildElement(o.getNumChildElements() - 1);
+    o.removeChildElement(last, false);
+    o.insertChildElement(last, 0);
+  });
+  CHECK(r6Reordered && r6Reordered->semanticHash == r6->semanticHash);
+  // Partial beat-stress overrides (e.g. removing 1 of the 4) must be rejected.
+  CHECK(!editedR6([](juce::XmlElement &o) {
+    o.removeChildElement(o.getChildElement(o.getNumChildElements() - 1), true);
+  }));
+  CHECK(error.contains("four beat-stress"));
+  // Non-zero beat-stress override must be rejected.
+  CHECK(!editedR6([&](juce::XmlElement &o) {
+    setValue(*o.getChildElement(o.getNumChildElements() - 1), "value", "double: 0.25");
+  }));
+  CHECK(error.contains("double:0"));
+
+  // r6 emits kPinnedBeatStressDimension (pitched, so no kUnpitchedBridgeDimension).
+  BridgeMapProject r6Project;
+  r6Project.documents[r6->contentHash] = r6;
+  r6Project.assignments[{0, 2}] = r6->contentHash;
+  NoteStreamTracker r6Tracker;
+  r6Tracker.setBridgeMaps(r6Project);
+  std::vector<Note> r6Notes;
+  NoteStreamTracker::Callbacks r6Callbacks;
+  r6Callbacks.onNoteStarted = [&](const Note &note) { r6Notes.push_back(note); };
+  r6Tracker.setCallbacks(r6Callbacks);
+  initialize(r6Tracker, *r6->compiled);
+  r6Tracker.processEvent(cc(102, 2));
+  r6Tracker.processEvent(key(72, 90));
+  CHECK(r6Notes.size() == 1);
+  CHECK(r6Notes[0].notation_dimensions().at(kPinnedPlaybackDimension) == 1.0f);
+  CHECK(r6Notes[0].notation_dimensions().at(kPinnedBeatStressDimension) == 1.0f);
+  CHECK(!r6Notes[0].notation_dimensions().count(kUnpitchedBridgeDimension));
+
+  // Unpitched r5 emits both kPinnedBeatStressDimension and kUnpitchedBridgeDimension.
+  const auto unpR5 = BridgeMapDocument::compile(
+      fixture("experiments/unpitched-percussion-bridge/unpitched-percussion-r5/Fiddle-Orchestral-UnpitchedPercussion-r5.doricolib"), error);
+  if (!unpR5) throw std::runtime_error(error.toStdString());
+  CHECK(unpR5->compiled->pinnedPlayback && unpR5->compiled->pinnedBeatStress && unpR5->compiled->hasPercussionMap);
+  BridgeMapProject unpProject;
+  unpProject.documents[unpR5->contentHash] = unpR5;
+  unpProject.assignments[{0, 2}] = unpR5->contentHash;
+  NoteStreamTracker unpTracker;
+  unpTracker.setBridgeMaps(unpProject);
+  std::vector<Note> unpNotes;
+  NoteStreamTracker::Callbacks unpCallbacks;
+  unpCallbacks.onNoteStarted = [&](const Note &note) { unpNotes.push_back(note); };
+  unpTracker.setCallbacks(unpCallbacks);
+  initialize(unpTracker, *unpR5->compiled);
+  unpTracker.processEvent(cc(102, 2));
+  unpTracker.processEvent(key(36, 90));
+  CHECK(unpNotes.size() == 1);
+  CHECK(unpNotes[0].notation_dimensions().at(kPinnedPlaybackDimension) == 1.0f);
+  CHECK(unpNotes[0].notation_dimensions().at(kPinnedBeatStressDimension) == 1.0f);
+  CHECK(unpNotes[0].notation_dimensions().at(kUnpitchedBridgeDimension) == 1.0f);
 }
 
 // An unpitched library carries a percussion map beside the expression map:
@@ -683,25 +757,23 @@ void tests() {
   CHECK(section("instrument.strings.oud") == BridgeSection::None);
   CHECK(section("instrument.pitchedpercussion.harp") == BridgeSection::None);
   for (const auto &info : bridgeSections()) {
-    const auto dir = std::string(info.section == BridgeSection::Strings ? "experiments/orchestral-strings-bridge/r5/"
-        : info.section == BridgeSection::Woodwinds ? "experiments/orchestral-winds-bridge/woodwinds-r3/"
-        : info.section == BridgeSection::Brass ? "experiments/orchestral-winds-bridge/brass-r3/"
-        : info.section == BridgeSection::PitchedPercussion ? "experiments/orchestral-percussion-bridge/pitched-percussion-r2/"
-        : info.section == BridgeSection::Fretted ? "experiments/fretted-bridge/fretted-r1/"
-        : "experiments/unpitched-percussion-bridge/unpitched-percussion-r4/");
+    const auto dir = std::string(info.section == BridgeSection::Strings ? "experiments/orchestral-strings-bridge/r6/"
+        : info.section == BridgeSection::Woodwinds ? "experiments/orchestral-winds-bridge/woodwinds-r4/"
+        : info.section == BridgeSection::Brass ? "experiments/orchestral-winds-bridge/brass-r4/"
+        : info.section == BridgeSection::PitchedPercussion ? "experiments/orchestral-percussion-bridge/pitched-percussion-r3/"
+        : info.section == BridgeSection::Fretted ? "experiments/fretted-bridge/fretted-r2/"
+        : "experiments/unpitched-percussion-bridge/unpitched-percussion-r5/");
     const auto built = BridgeMapDocument::compile(fixture((dir + info.templateFile).c_str()), error);
     if (!built) throw std::runtime_error(std::string(info.templateFile) + ": " + error.toStdString());
-    CHECK(built->schema == 2 && built->compiled->pinnedPlayback);
+    CHECK(built->schema == 2 && built->compiled->pinnedPlayback && built->compiled->pinnedBeatStress);
     CHECK((info.section == BridgeSection::UnpitchedPercussion) == built->compiled->hasPercussionMap);
     // The section's stems and the percussion map's instruments stay in lockstep.
     for (const auto &instrument : built->percussionInstruments)
       CHECK(section(instrument) == info.section);
     if (info.section == BridgeSection::UnpitchedPercussion) {
-      // r4: r2's 75 instruments, r3's 49 from Dorico's kits and sticking
-      // (Left/Right) as an add-on (docs/percussion-kits.md), and Dorico's 40
-      // remaining single unpitched instruments.
+      // r5: r4's 164 instruments + pinned beat stress.
       CHECK(built->percussionInstruments.size() == 164);
-      CHECK(built->percussionMapId == "drumkitmap.user.Fiddle.OrchestralUnpitchedPercussion.r4");
+      CHECK(built->percussionMapId == "drumkitmap.user.Fiddle.OrchestralUnpitchedPercussion.r5");
       const auto sticking = std::find_if(built->compiled->dimensions.begin(), built->compiled->dimensions.end(),
           [](const auto &d) { return d.values.size() == 3 && d.values.at(2).techniques == std::set<std::string>{"pt.left"}; });
       CHECK(sticking != built->compiled->dimensions.end() &&

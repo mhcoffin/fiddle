@@ -44,25 +44,29 @@ note-on used, and a dropped note's note-off is dropped too.
 | `pitch` | 0–127 |
 | `velocity` | 1–127; Fiddle clamps what the script leaves |
 | `channel` | 1–16 |
+| `beat_stress` | dynamic-level beat emphasis for this note's start, in Dorico dynamic levels (−12 to +12; pinned bridge notes only, ignored otherwise). Pre-filled with Fiddle's beat stress (from Project Settings or the layer's expression map, when the bridge map pins beat stress; `0` on older bridges). Change or zero it (`note.beat_stress = 0`) to reshape or flatten beat emphasis across starting CC1 and velocity; live mid-note CC1 hairpins follow the written curve |
+| `dynamic_delta` | extra dynamic-level shift for this note's start, in Dorico dynamic levels (−12 to +12, starts at `0`; pinned bridge notes only, ignored otherwise). Adds on top of articulation and `beat_stress` before the layer's dynamic curve converts to starting CC or velocity |
 | `start_offset_ms` | moves the note, and its end with it: negative is earlier. At most 500 ms either way, within the playback delay |
 | `length_delta_ms` | makes the note longer or shorter. Fiddle never shortens a note below 10 ms |
 | `max_length_ms` | the longest the note lasts (at least 10). Fiddle ends a longer note then, and Dorico's later note-off sends nothing more |
 | `drop` | `true` drops the note |
 | `techniques` | the playing techniques the expression map chooses from, as a set: `note.techniques.staccato`. Change it to choose another articulation (`note.techniques.legato = nil`); a list (`{ "staccato" }`) works too. Defaults the note had stay |
-| `id`, `beat`, `dimensions` | read only: Dorico's note id, how strong its beat is (see Beats below), and Dorico's raw notation values |
+| `id`, `beat`, `dynamic`, `dimensions` | read only: Dorico's note id, how strong its beat is (see Beats below), the note's written Dorico dynamic level (`0.5` ≈ *mf*, `1.0` ≈ *f*, `nil` when not on a pinned bridge map), and Dorico's raw notation values |
 | `note:cc(number, value, offset_ms, anchor)` | sends a controller with the note: `offset_ms` (default 0) from its start, or from its end with `anchor` `"end"` |
 
 When a layer has several scripts, each sees the note as the one before left
-it: start offsets and length changes add up, and the shortest
-`max_length_ms` wins.
+it: start offsets, length changes, and `dynamic_delta` carry through, `beat_stress`
+keeps the previous script's value, and the shortest `max_length_ms` wins.
 
 ### Beats
 
 `note.beat` comes from Dorico's metronome click (`docs/clicks.md`): 0 for a
 note on a downbeat, 1 on another beat, 2 on a subdivision beat of a compound
 meter (6/8's beats 2, 3, 5, 6), and 3 for anything else — in 4/4 an eighth
-between beats is 3. Fiddle only knows the beats if Dorico sends it the click,
-which takes two settings in each Dorico project:
+between beats is 3. Fiddle uses `note.beat` both for scripts and to apply its
+own beat stress on current bridge maps (see bundled `beat_emphasis.lua` to
+scale or reshape beat stress per layer). Fiddle only knows the beats if Dorico
+sends it the click, which takes two settings in each Dorico project:
 
 1. In Play mode, route the **Tempo** track to Fiddle, port 1, channel 1
    (**Set Click Routing**). Install Playback Template can't do this: Dorico

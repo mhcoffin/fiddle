@@ -34,6 +34,7 @@
 #include "NativePlugin/AudioConsumer.h"
 #include "NoteStreamTracker.h"
 #include "NoteInspection.h"
+#include "MetronomeTempoTracker.h"
 
 #include <algorithm>
 #include <array>
@@ -2015,6 +2016,33 @@ void testBundledLuaScripts() {
   fiddle::LuaPlugin staccato(catalog.findByFileName("force_staccato.lua")->filePath);
   staccato.setLogCallback([](const std::string &, bool) {});
   REQUIRE(staccato.load() && staccato.onNote(note, {})->maxLengthMs == 80);
+
+  // Beat Emphasis: defaults keep Fiddle's beat stress; amount=0 flattens it;
+  // per-beat offsets add directly in dynamic levels.
+  const auto *beatMeta = catalog.findByFileName("beat_emphasis.lua");
+  REQUIRE(beatMeta && beatMeta->params.size() == 5);
+  fiddle::LuaPlugin beatEmphasis(beatMeta->filePath);
+  beatEmphasis.setLogCallback([](const std::string &, bool) {});
+  REQUIRE(beatEmphasis.load());
+  fiddle::Note downbeat;
+  downbeat.set_note_number(60);
+  downbeat.set_start_velocity(80);
+  downbeat.set_beat_prominence(0);
+  (*downbeat.mutable_notation_dimensions())[fiddle::kPinnedPlaybackDimension] = 1.0f;
+  (*downbeat.mutable_notation_dimensions())[fiddle::kPinnedBeatStressDimension] = 1.0f;
+  const auto pass = beatEmphasis.onNote(downbeat, {});
+  REQUIRE(pass && !pass->beatStress.has_value());
+  REQUIRE(beatEmphasis.setParamValue("amount", fiddle::LuaParamValue(0.0)));
+  const auto flat = beatEmphasis.onNote(downbeat, {});
+  REQUIRE(flat && flat->beatStress.has_value() && std::abs(*flat->beatStress) < 1e-6);
+  REQUIRE(beatEmphasis.setParamValue("downbeat", fiddle::LuaParamValue(0.6)));
+  const auto lifted = beatEmphasis.onNote(downbeat, {});
+  REQUIRE(lifted && lifted->beatStress.has_value() && std::abs(*lifted->beatStress - 0.6) < 1e-6);
+  fiddle::Note offbeat = downbeat;
+  offbeat.set_beat_prominence(3);
+  REQUIRE(beatEmphasis.setParamValue("offbeat", fiddle::LuaParamValue(-0.3)));
+  const auto dipped = beatEmphasis.onNote(offbeat, {});
+  REQUIRE(dipped && dipped->beatStress.has_value() && std::abs(*dipped->beatStress - (-0.3)) < 1e-6);
 }
 
 void testLuaSavedCopies() {
@@ -2417,6 +2445,195 @@ void testLuaScriptApi() {
   fiddle::LuaPlugin legacy(sandbox.directory.getChildFile("old.lua").getFullPathName().toStdString());
   legacy.setLogCallback([](const std::string &, bool) {});
   REQUIRE(!legacy.load() && legacy.fileStatus() == fiddle::LuaPlugin::FileStatus::unchanged);
+}
+
+void testLuaBeatStressAndDynamicApi() {
+  std::vector<std::string> errors;
+  const auto load = [&](const std::string &source) {
+    auto plugin = std::make_shared<fiddle::LuaPlugin>("beat_api.lua");
+    plugin->setLogCallback([&](const std::string &msg, bool err) {
+      if (err) errors.push_back(msg);
+    });
+    REQUIRE(plugin->loadSaved(source));
+    return plugin;
+  };
+  const fiddle::DoricoDynamics bridgeLinear{0.5, 1.0, 1.0, fiddle::kBridgeDynamicsMinLevel,
+                                            fiddle::kBridgeDynamicsMaxLevel, 0, 0, 0, 0};
+  const auto pinned = [&](uint64_t id, const char *pt, double level, bool cc, int beat, bool pinnedBeat) {
+    fiddle::Note note;
+    note.set_id(id);
+    note.set_channel(2);
+    note.set_note_number(60);
+    note.set_beat_prominence(beat);
+    note.set_dynamics_mode(cc ? fiddle::Note::CC : fiddle::Note::VELOCITY);
+    (*note.mutable_notation_techniques())["base"] = pt;
+    (*note.mutable_notation_dimensions())[fiddle::kPinnedPlaybackDimension] = 1.0f;
+    if (pinnedBeat)
+      (*note.mutable_notation_dimensions())[fiddle::kPinnedBeatStressDimension] = 1.0f;
+    const int encoded = bridgeLinear.midiValue(level);
+    if (cc) {
+      note.set_start_velocity(100);
+      auto *point = (*note.mutable_cc_automation())[1].add_points();
+      point->set_value(static_cast<uint32_t>(encoded));
+    } else {
+      note.set_start_velocity(static_cast<uint32_t>(encoded));
+    }
+    return note;
+  };
+
+  // note.dynamic is read-only (number when pinned, nil when unpinned),
+  // note.beat_stress is seeded from Fiddle's beat stress, and note.dynamic_delta
+  // carries across chained scripts to both CC and velocity switches.
+  auto inspectAndBoost = load(R"lua(return { on_note = function(note, ctx)
+    assert(note.dynamic ~= nil and math.abs(note.dynamic - 0.5) < 0.15)
+    assert(math.abs(note.beat_stress - 0.25) < 1e-6)
+    assert(note.dynamic_delta == 0)
+    note.beat_stress = 0.0
+    note.dynamic_delta = 0.5
+  end })lua");
+  auto addMore = load(R"lua(return { on_note = function(note, ctx)
+    assert(note.beat_stress == 0.0)
+    assert(math.abs(note.dynamic_delta - 0.5) < 1e-6)
+    note.dynamic_delta = note.dynamic_delta + 0.5
+  end })lua");
+
+  auto em = std::make_shared<fiddle::ExpressionMapData>();
+  em->combinations.push_back(fiddle::TechniqueCombination{
+      .name = "Long", .techniqueIDs = {"pt.natural"},
+      .volumeType = fiddle::VolumeType::kCC, .volumeCC = 1});
+  em->combinations.push_back(fiddle::TechniqueCombination{
+      .name = "Short", .techniqueIDs = {"pt.staccato"},
+      .volumeType = fiddle::VolumeType::kNoteVelocity});
+
+  fiddle::AnnotatorChain chain;
+  chain.add(std::make_unique<fiddle::LuaAnnotator>(inspectAndBoost));
+  chain.add(std::make_unique<fiddle::LuaAnnotator>(addMore));
+  chain.add(std::make_unique<fiddle::ExpressionMapAnnotator>(em));
+
+  fiddle::AnnotatorContext at;
+  const double encodedLevel = fiddle::bridgeDynamicLevel(bridgeLinear.midiValue(0.5));
+  const int expectedValue = at.doricoDynamics.midiValue(encodedLevel + 1.0); // beat_stress=0, dynamic_delta=1.0
+
+  auto ccNote = pinned(1, "pt.natural", 0.5, true, 0, true);
+  chain.onNoteStart(ccNote, at);
+  REQUIRE(errors.empty());
+  REQUIRE(ccNote.during_note_size() == 1 && ccNote.during_note(0).param2() == expectedValue);
+
+  auto velNote = pinned(2, "pt.staccato", 0.5, false, 0, true);
+  chain.onNoteStart(velNote, at);
+  REQUIRE(errors.empty());
+  REQUIRE(static_cast<int>(velNote.start_velocity()) == expectedValue);
+
+  // Unpinned note: note.dynamic is nil; writing note.dynamic always errors.
+  auto checkUnpinned = load(R"lua(return { on_note = function(note)
+    assert(note.dynamic == nil)
+    assert(note.beat_stress == 0)
+  end })lua");
+  fiddle::Note unpinned;
+  unpinned.set_id(3);
+  unpinned.set_note_number(60);
+  unpinned.set_start_velocity(80);
+  unpinned.set_beat_prominence(0);
+  fiddle::LuaAnnotator unpinnedAnn(checkUnpinned);
+  unpinnedAnn.onNoteStart(unpinned, at);
+  REQUIRE(errors.empty());
+
+  auto writeDynamic = load("return { on_note = function(note) note.dynamic = 1.0 end }");
+  fiddle::LuaAnnotator badWrite(writeDynamic);
+  auto n4 = pinned(4, "pt.natural", 0.5, true, 0, true);
+  badWrite.onNoteStart(n4, at);
+  REQUIRE(errors.size() == 1 && errors[0].find("can't be changed") != std::string::npos);
+  errors.clear();
+  auto n5 = unpinned;
+  badWrite.onNoteStart(n5, at);
+  REQUIRE(errors.size() == 1 && errors[0].find("can't be changed") != std::string::npos);
+  errors.clear();
+
+  // layerDynamics and isUnpitched in AnnotatorContext seed note.beat_stress.
+  auto checkUnpitched = load(R"lua(return { on_note = function(note)
+    assert(math.abs(note.beat_stress - 0.55) < 1e-6)
+  end })lua");
+  fiddle::AnnotatorContext unpAt;
+  fiddle::DoricoDynamics customDyn;
+  customDyn.unpitchedPrimaryBeatStress = 0.55;
+  unpAt.layerDynamics = customDyn;
+  unpAt.isUnpitched = true;
+  auto n6 = pinned(6, "pt.staccato", 0.5, false, 0, true);
+  fiddle::LuaAnnotator(checkUnpitched).onNoteStart(n6, unpAt);
+  REQUIRE(errors.empty());
+
+  // Legacy 15-override note (no kPinnedBeatStressDimension): note.beat_stress
+  // starts at 0, and setting it explicitly overrides downstream dynamics.
+  auto overrideLegacy = load(R"lua(return { on_note = function(note)
+    assert(note.beat_stress == 0)
+    note.beat_stress = 0.5
+  end })lua");
+  fiddle::AnnotatorChain legacyChain;
+  legacyChain.add(std::make_unique<fiddle::LuaAnnotator>(overrideLegacy));
+  legacyChain.add(std::make_unique<fiddle::ExpressionMapAnnotator>(em));
+  auto legacyNote = pinned(7, "pt.natural", 0.5, true, 0, false);
+  legacyChain.onNoteStart(legacyNote, at);
+  REQUIRE(errors.empty());
+  REQUIRE(legacyNote.during_note_size() == 1 &&
+          legacyNote.during_note(0).param2() == at.doricoDynamics.midiValue(encodedLevel + 0.5));
+
+  // ProjectSettings V4 serialization: default beat stress emits no extra line;
+  // custom beat stress round-trips and out-of-range values are rejected.
+  fiddle::ProjectSettings def;
+  const std::string defSer = def.serialize();
+  REQUIRE(fiddle::ProjectSettings::deserialize(defSer) == def);
+  fiddle::ProjectSettings custom;
+  custom.doricoDynamics.primaryBeatStress = 0.4;
+  custom.doricoDynamics.beatStress = 0.15;
+  custom.doricoDynamics.unpitchedPrimaryBeatStress = 0.5;
+  custom.doricoDynamics.unpitchedBeatStress = 0.2;
+  const std::string customSer = custom.serialize();
+  REQUIRE(customSer != defSer);
+  const auto roundTripped = fiddle::ProjectSettings::deserialize(customSer);
+  REQUIRE(roundTripped == custom);
+  // Out-of-range beat stress on the optional line falls back to defaults safely.
+  const std::string badLine = defSer + "99.0 0.1 0.35 0.15\n";
+  REQUIRE(fiddle::ProjectSettings::deserialize(badLine).doricoDynamics == fiddle::DoricoDynamics{});
+}
+
+void testMetronomeTempoTrackerSnapWindow() {
+  fiddle::MetronomeTempoTracker tracker;
+  tracker.setSampleRate(48000.0);
+  // 120 BPM => 0.5 s/beat => 15% = 75 ms, clamped to 25 ms = 1200 samples.
+  tracker.onBeat(83, 1000);
+  tracker.onBeat(79, 25000);
+  REQUIRE(std::abs(tracker.getCurrentBpm() - 120.0) < 0.5);
+  REQUIRE(tracker.beatSnapSamples() == 1200);
+
+  // 96 kHz scales the 25 ms cap to 2400 samples.
+  tracker.reset();
+  tracker.setSampleRate(96000.0);
+  tracker.onBeat(83, 1000);
+  tracker.onBeat(79, 49000);
+  REQUIRE(tracker.beatSnapSamples() == 2400);
+
+  // Fast tempo (480 BPM => 125 ms/beat => 15% = 18.75 ms = 900 samples at 48 kHz):
+  // a 16th-note offset (31.25 ms = 1500 samples) must be classified as OffBeat,
+  // not snapped to the beat!
+  tracker.reset();
+  tracker.setSampleRate(48000.0);
+  tracker.onBeat(83, 1000);
+  tracker.onBeat(79, 7000);  // 125 ms = 480 BPM
+  tracker.onBeat(71, 13000); // compound subdivision click
+  REQUIRE(tracker.beatSnapSamples() == 900);
+  REQUIRE(tracker.getProminenceAt(7000) == fiddle::MetronomeTempoTracker::kProminenceMedium);
+  REQUIRE(tracker.getProminenceAt(7000 + 1500) == fiddle::MetronomeTempoTracker::kProminenceOffBeat);
+  REQUIRE(tracker.getProminenceAt(13000) == fiddle::MetronomeTempoTracker::kProminenceWeak);
+
+  // Custom metronome MIDI note numbers work instead of hardcoded 83/79.
+  tracker.reset();
+  tracker.downbeatNote = 76;
+  tracker.otherBeatNote = 77;
+  tracker.onBeat(76, 1000);
+  tracker.onBeat(77, 25000);
+  REQUIRE(std::abs(tracker.getCurrentBpm() - 120.0) < 0.5);
+  REQUIRE(tracker.getProminenceAt(1000) == fiddle::MetronomeTempoTracker::kProminenceStrong);
+  REQUIRE(tracker.getProminenceAt(25000) == fiddle::MetronomeTempoTracker::kProminenceMedium);
 }
 
 void testFrozenSaveCapturesEachPluginOnce() {
@@ -4195,9 +4412,9 @@ void testBridgeSectionsFromChairs() {
   fiddle::BridgeMapCommands bridges(f.mixer, tracker, f.undo, [] {}, [&] { return busy; });
   const auto root = juce::File(FIDDLE_TEST_ROOT).getChildFile("experiments");
   const auto load = [&](const fiddle::BridgeSectionInfo &info) {
-    for (const auto *dir : {"orchestral-strings-bridge/r5", "orchestral-winds-bridge/woodwinds-r3",
-                            "orchestral-winds-bridge/brass-r3", "orchestral-percussion-bridge/pitched-percussion-r2",
-                            "unpitched-percussion-bridge/unpitched-percussion-r4", "fretted-bridge/fretted-r1"}) {
+    for (const auto *dir : {"orchestral-strings-bridge/r6", "orchestral-winds-bridge/woodwinds-r4",
+                            "orchestral-winds-bridge/brass-r4", "orchestral-percussion-bridge/pitched-percussion-r3",
+                            "unpitched-percussion-bridge/unpitched-percussion-r5", "fretted-bridge/fretted-r2"}) {
       const auto file = root.getChildFile(dir).getChildFile(info.templateFile);
       if (file.existsAsFile()) return file.loadFileAsString();
     }
@@ -4221,7 +4438,7 @@ void testBridgeSectionsFromChairs() {
   REQUIRE(!project.assignments.count({0, 6}));
   REQUIRE(project.assignments.at({0, 7}) == project.sections.at("unpitched-percussion"));
   REQUIRE(project.documents.at(project.sections.at("unpitched-percussion"))->percussionMapId
-          == "drumkitmap.user.Fiddle.OrchestralUnpitchedPercussion.r4");
+          == "drumkitmap.user.Fiddle.OrchestralUnpitchedPercussion.r5");
   REQUIRE(project.assignments.at({0, 8}) == project.sections.at("fretted"));
   REQUIRE(project.assignments.at({0, 9}) == project.sections.at("fretted"));
   // Reapplying unchanged chairs records nothing.
@@ -4257,7 +4474,7 @@ void testBridgeSectionsFromChairs() {
     return juce::var();
   };
   REQUIRE(bool(section("strings")["updateAvailable"]) && !bool(section("strings")["pinsPlayback"]));
-  REQUIRE(int(section("strings")["builtInRevision"]) == 5 && bool(section("strings")["builtInPinsPlayback"]));
+  REQUIRE(int(section("strings")["builtInRevision"]) == 6 && bool(section("strings")["builtInPinsPlayback"]));
   REQUIRE(!bool(section("woodwinds")["updateAvailable"]) && bool(section("woodwinds")["pinsPlayback"]));
   const auto beforeUpdate = f.mixer.projectSettings().bridgeMapsJson;
   busy = true;
@@ -4269,7 +4486,7 @@ void testBridgeSectionsFromChairs() {
   REQUIRE(project.assignments.at({0, 2}) == project.sections.at("strings"));
   REQUIRE(project.assignments.at({1, 2}) == project.sections.at("strings"));
   REQUIRE(project.documents.size() == 6 && !project.documents.count(r3->contentHash));
-  REQUIRE(project.documents.at(project.sections.at("strings"))->revision == 5);
+  REQUIRE(project.documents.at(project.sections.at("strings"))->revision == 6);
   status = bridges.status();
   REQUIRE(!bool(section("strings")["updateAvailable"]));
   // Nothing left to update records nothing.
@@ -5442,6 +5659,8 @@ int main(int argc, char **argv) {
   run("Lua layers play their saved copies until the new file is used", testLuaSavedCopies);
   run("Lua randomness repeats on every pass, per layer", testLuaRandomnessRepeatsEachPass);
   run("Lua scripts change notes, controllers and timing through the checked API", testLuaScriptApi);
+  run("Lua scripts read note.dynamic and shape beat_stress and dynamic_delta across CC and velocity", testLuaBeatStressAndDynamicApi);
+  run("MetronomeTempoTracker scales snap window with sample rate and tempo", testMetronomeTempoTrackerSnapWindow);
   run("instrument replacement undo preserves both edited states", testInstrumentReplacementStateUndo);
   run("batch library refresh preserves independent live, imported, pending and missing state", testLayerLibrarySetupUndo);
   run("FX add/remove cycles preserve edited and pending state on all racks", testFxStateUndo);

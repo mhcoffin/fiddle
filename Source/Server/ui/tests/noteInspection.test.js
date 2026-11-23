@@ -17,6 +17,8 @@ test("incoming techniques and non-length dimensions remain visible", () => {
         receivedDimensions: {
             dorico_length_category: 1,
             dorico_pinned_playback: 1,
+            dorico_pinned_beat_stress: 1,
+            dorico_unpitched: 1,
             custom_amount: 0.75,
         },
     };

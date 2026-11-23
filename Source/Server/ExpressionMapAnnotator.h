@@ -280,9 +280,10 @@ public:
       if (pinned) {
         // Levels from the bridge, re-expressed on this map's curve.
         liveDynamics_ = emData_->dynamicsOverrides.over(ctx.doricoDynamics);
+        const bool unpitched = ctx.isUnpitched || isUnpitchedBridgeNote(note);
         PinnedDynamics::apply(note, liveDynamics_, techniqueIDs, takesVelocityDynamics(*match.base),
                               controllerTargets(*match.base), match.base->velocityFactor,
-                              ctx.sampleRate);
+                              ctx.sampleRate, unpitched);
       } else {
         emitDynamics(note, *match.base, ctx.sampleRate);
       }

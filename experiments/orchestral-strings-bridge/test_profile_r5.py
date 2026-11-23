@@ -38,7 +38,7 @@ class WrittenDurations(unittest.TestCase):
         percussion = load("orchestral-percussion-bridge", "profiles")
         result = [(r5, r4, g.HERE / "r5")]
         for key in ("woodwinds", "brass"):
-            result.append((winds.CURRENT[key], winds.SCHEMA2[key],
+            result.append((winds.REVISIONS[3][key], winds.SCHEMA2[key],
                            EXPERIMENTS / "orchestral-winds-bridge" / f"{key}-r3"))
         result.append((percussion.PITCHED_PERCUSSION_R2, percussion.PITCHED_PERCUSSION,
                        EXPERIMENTS / "orchestral-percussion-bridge" / "pitched-percussion-r2"))

@@ -9,6 +9,26 @@
 
 namespace fiddle {
 
+/// Whether Dorico sent this note at its written length: its bridge map pins
+/// Dorico's note-duration playback options to 100%.
+inline bool hasPinnedPlayback(const fiddle::Note &note) {
+  const auto it = note.notation_dimensions().find(kPinnedPlaybackDimension);
+  return it != note.notation_dimensions().end() && it->second > 0.5f;
+}
+
+/// Whether the bridge map also pinned Dorico's four beat-stress options to 0,
+/// so Fiddle applies beat emphasis per layer instead of Dorico.
+inline bool hasPinnedBeatStress(const fiddle::Note &note) {
+  const auto it = note.notation_dimensions().find(kPinnedBeatStressDimension);
+  return it != note.notation_dimensions().end() && it->second > 0.5f;
+}
+
+/// Whether the note was decoded by an unpitched percussion bridge map.
+inline bool isUnpitchedBridgeNote(const fiddle::Note &note) {
+  const auto it = note.notation_dimensions().find(kUnpitchedBridgeDimension);
+  return it != note.notation_dimensions().end() && it->second > 0.5f;
+}
+
 /// Dynamics of notes from a bridge that pins Dorico's playback options
 /// (kPinnedPlaybackDimension). Each value the bridge sent (CC1 or velocity) is
 /// read back as Dorico's dynamic level and re-expressed on the layer's own
@@ -35,16 +55,33 @@ struct PinnedDynamics {
     return static_cast<int>(note.start_velocity());
   }
 
+  /// Beat-stress delta (in Dorico dynamic levels) for `note` on a layer whose
+  /// resolved dynamics are `layer`. A Lua script's explicit `note.beat_stress`
+  /// replaces the layer default; legacy 15-override bridges (where Dorico
+  /// already applied beat stress) default to 0 so stress is not doubled.
+  static double effectiveBeatStress(const fiddle::Note &note,
+                                    const DoricoDynamics &layer,
+                                    bool unpitched = false) {
+    if (note.has_beat_stress_override())
+      return note.beat_stress_delta();
+    if (!hasPinnedBeatStress(note))
+      return 0.0;
+    return layer.beatStressDelta(static_cast<int>(note.beat_prominence()), unpitched);
+  }
+
   /// Re-express the note's dynamics for a layer: the velocity (when the layer
   /// takes dynamics on velocity, else Dorico's fixed controller-dynamics
   /// velocity, scaled by `velocityFactor`) and, for each of `controllers`,
   /// the note's CC1 points (or its starting dynamic) as during-note CCs. The
-  /// note's articulations add their level, as Dorico adds them per note.
+  /// note's articulations, beat stress, and any Lua `dynamic_delta` add their
+  /// levels before mapping through the layer's curve.
   static void apply(fiddle::Note &note, const DoricoDynamics &layer,
                     const std::set<std::string> &techniques, bool velocityDynamics,
                     const std::vector<int> &controllers, float velocityFactor,
-                    double sampleRate) {
-    const double delta = layer.articulationDelta(techniques);
+                    double sampleRate, bool unpitched = false) {
+    const double delta = layer.articulationDelta(techniques) +
+                         effectiveBeatStress(note, layer, unpitched) +
+                         note.dynamic_delta();
     const int start = startValue(note);
     for (const int controller : controllers) {
       const auto it = note.cc_automation().find(1);

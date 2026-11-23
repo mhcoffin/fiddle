@@ -20,22 +20,22 @@ struct BridgeSectionInfo {
 
 inline const std::array<BridgeSectionInfo, 6> &bridgeSections() {
   static const std::array<BridgeSectionInfo, 6> sections{{
-      {BridgeSection::Strings, "strings", "Orchestral strings", "Fiddle-Orchestral-Strings-r5.doricolib"},
-      {BridgeSection::Woodwinds, "woodwinds", "Orchestral woodwinds", "Fiddle-Orchestral-Woodwinds-r3.doricolib"},
-      {BridgeSection::Brass, "brass", "Orchestral brass", "Fiddle-Orchestral-Brass-r3.doricolib"},
+      {BridgeSection::Strings, "strings", "Orchestral strings", "Fiddle-Orchestral-Strings-r6.doricolib"},
+      {BridgeSection::Woodwinds, "woodwinds", "Orchestral woodwinds", "Fiddle-Orchestral-Woodwinds-r4.doricolib"},
+      {BridgeSection::Brass, "brass", "Orchestral brass", "Fiddle-Orchestral-Brass-r4.doricolib"},
       {BridgeSection::PitchedPercussion, "pitched-percussion", "Orchestral pitched percussion",
-       "Fiddle-Orchestral-PitchedPercussion-r2.doricolib"},
+       "Fiddle-Orchestral-PitchedPercussion-r3.doricolib"},
       // Single unpitched instruments (every one Dorico has on a one-line
       // percussion staff), including every instrument of Dorico's kits; kit IDs (instrument.kit.*) are not mapped, because a
       // kit's instruments have chairs of their own (docs/percussion-kits.md).
       // The stems must match the percussion map's instrument list
       // (experiments/unpitched-percussion-bridge/profiles.py); a test keeps them so.
       {BridgeSection::UnpitchedPercussion, "unpitched-percussion", "Orchestral unpitched percussion",
-       "Fiddle-Orchestral-UnpitchedPercussion-r4.doricolib"},
+       "Fiddle-Orchestral-UnpitchedPercussion-r5.doricolib"},
       // Guitars, basses, lutes and every other instrument.fretted.* entity,
       // plus the guitarrón (experiments/fretted-bridge; a test keeps the
       // stems in step with profiles.py).
-      {BridgeSection::Fretted, "fretted", "Fretted instruments", "Fiddle-Fretted-r1.doricolib"},
+      {BridgeSection::Fretted, "fretted", "Fretted instruments", "Fiddle-Fretted-r2.doricolib"},
   }};
   return sections;
 }

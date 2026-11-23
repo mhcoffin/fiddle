@@ -59,9 +59,28 @@ PINNED_OPTIONS = tuple((option, "int: 100") for option in DURATION_OPTIONS) + (
     ("dynamicsOptions.tenutoDynamicDelta", "double: 0"),
     ("dynamicsOptions.ghostNoteDynamicDelta", "double: 0"))
 
+# Beat-stress overrides pinned to 0 so Fiddle applies beat emphasis per layer
+# (from each layer's expression map overrides, Settings, and Lua MIDI FX).
+BEAT_STRESS_OPTIONS = (
+    ("dynamicsOptions.primaryBeatStressDelta", "double: 0"),
+    ("dynamicsOptions.beatStressDelta", "double: 0"),
+    ("dynamicsOptions.unpitchedPercussionPrimaryBeatStressDelta", "double: 0"),
+    ("dynamicsOptions.unpitchedPercussionBeatStressDelta", "double: 0"),
+)
+
 
 def written_durations(spec):
     return getattr(spec, "WRITTEN_DURATIONS", False)
+
+
+def pinned_beat_stress(spec):
+    return getattr(spec, "PINNED_BEAT_STRESS", False)
+
+
+def playback_options(spec):
+    if not written_durations(spec):
+        return ()
+    return PINNED_OPTIONS + (BEAT_STRESS_OPTIONS if pinned_beat_stress(spec) else ())
 
 
 def wire_schema(spec):
@@ -332,12 +351,13 @@ def build(spec=legacy_profile):
     if schema >= 2:
         fingerprint_data.update(wire_schema=schema, typed_off=TYPED_OFF, beacon_pitches=list(BEACON_PITCHES))
     if written_durations(spec):
-        fingerprint_data.update(playback_overrides=dict(PINNED_OPTIONS))
+        fingerprint_data.update(playback_overrides=dict(playback_options(spec)))
     fingerprint = hashlib.sha256(json.dumps(fingerprint_data, sort_keys=True).encode()).hexdigest()
     if schema >= 2:
         description = (f"Fiddle bridge wire schema 2: typed Off (On+{TYPED_OFF}) and revision beacon on "
                        f"KS{BEACON_PITCHES[0]}/KS{BEACON_PITCHES[1]}. "
                        + ("Note durations pinned to 100% (written lengths). " if written_durations(spec) else "")
+                       + ("Beat stress pinned to 0 (Fiddle-owned). " if pinned_beat_stress(spec) else "")
                        + "Pending Dorico host acceptance. "
                        f"{label}: {1 + len(dims)} conduits, {len(source_bases)} bases, "
                        f"{len(owners)} add-ons. Specification SHA256: " + fingerprint)
@@ -410,11 +430,10 @@ def build(spec=legacy_profile):
         sub(group, "name", section + ": " + key.replace("_", " "))
         sub(group, "techniqueIDs", ", ".join(pts))
     overrides = sub(definition, "playbackOptionsOverrides", array="true")
-    if written_durations(spec):
-        for option, value in PINNED_OPTIONS:
-            row = sub(overrides, "optionsOverride")
-            sub(row, "option", option)
-            sub(row, "value", value)
+    for option, value in playback_options(spec):
+        row = sub(overrides, "optionsOverride")
+        sub(row, "option", option)
+        sub(row, "value", value)
     percussion = percussion_definitions(root, spec, catalog)
     ET.indent(root, space="  ")
     xml = ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
@@ -429,6 +448,7 @@ def build(spec=legacy_profile):
     manifest = dict(schema_version=1, revision=spec.REVISION, name=spec.NAME, entity_id=spec.ENTITY_ID,
                     runtime_compatible=schema >= 2, dorico_import_verified=False,
                     **({"written_durations": True} if written_durations(spec) else {}),
+                    **({"pinned_beat_stress": True} if pinned_beat_stress(spec) else {}),
                     musical_midi_range=[21, 114], counts=counts,
                     specification_sha256=fingerprint, map_sha256=hashlib.sha256(xml).hexdigest(),
                     base_cc=102, bases=base_table, dimensions=dims, aliases=spec.ALIASES)
@@ -544,12 +564,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--dorico-catalog", type=Path)
-    parser.add_argument("--revision", type=int, choices=(2, 3, 4, 5), default=5,
-                        help="Default: current r5; r2-r4 reproduce frozen artifacts")
+    parser.add_argument("--revision", type=int, choices=(2, 3, 4, 5, 6), default=6,
+                        help="Default: current r6; r2-r5 reproduce frozen artifacts")
     args = parser.parse_args()
     if args.dorico_catalog:
         check_dorico(args.dorico_catalog)
-    if args.revision == 5:
+    if args.revision == 6:
+        import profile_r6 as spec
+        destination = HERE / "r6"
+    elif args.revision == 5:
         import profile_r5 as spec
         destination = HERE / "r5"
     elif args.revision == 4:

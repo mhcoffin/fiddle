@@ -128,7 +128,13 @@ FRETTED = SimpleNamespace(
                  "requinto; tiple; tres; vihuelas; Portuguese guitar"],
     EXTRA_MUTEX_GROUPS=[], EXCLUSIONS=EXCLUSIONS, FAMILY_EXCLUSIONS=FAMILY_EXCLUSIONS,
 )
-REVISIONS = [FRETTED]
+# r1 is frozen; r2 pins Dorico's four beat-stress options to 0.
+FRETTED_R2 = SimpleNamespace(**{
+    **vars(FRETTED), "REVISION": 2, "PINNED_BEAT_STRESS": True,
+    "NAME": "Fiddle Bridge - Fretted r2 (host test)",
+    "ENTITY_ID": "xmap.user.Fiddle.Fretted.r2",
+})
+REVISIONS = [FRETTED, FRETTED_R2]
 
 # The Dorico instruments the section covers, as BridgeSections.h stems: every
 # instrument.fretted.* entity (keyed variants and aliases match the stem) and

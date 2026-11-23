@@ -1,6 +1,8 @@
 #include "AudioDeviceSettings.h"
 #include "AudioDeviceSettingsStore.h"
 
+#include <cmath>
+
 namespace fiddle {
 namespace {
 class SettingsContent final : public juce::Component, private juce::Timer {
@@ -67,8 +69,9 @@ public:
     }
     durationsHelp_.setText(
         "Copy these from this score's Library > Playback Options (Timing, Dynamics) in Dorico. "
-        "Bridge maps make Dorico send written lengths and linear dynamics; Fiddle applies these "
-        "values to each layer unless its expression map overrides them. Saved with the project.",
+        "Bridge maps send written lengths, linear dynamics, and zero beat stress; Fiddle applies "
+        "these values per layer (beat stress needs Dorico's click routed to Fiddle port 1, ch 1 "
+        "and enabled). Saved with the project.",
         juce::dontSendNotification);
     durationsHelp_.setJustificationType(juce::Justification::topLeft);
 
@@ -126,7 +129,7 @@ public:
     addAndMakeVisible(returnWindowsHelp_);
     addAndMakeVisible(deviceGroup_);
     addAndMakeVisible(selector_);
-    setSize(780, 1170);
+    setSize(780, 1202);
     refresh();
     startTimerHz(4);
   }
@@ -268,18 +271,31 @@ private:
     add("Max level", "", 0, 12, 1,
         [](const S &s) { return s.dynamics.maxLevel; },
         [](S &s, double v) { s.dynamics.maxLevel = static_cast<int>(v); });
+    const auto round2 = [](double v) { return std::round(v * 100.0) / 100.0; };
     add("Accents +", "", 0, 6, 0.05,
         [](const S &s) { return s.dynamics.accent; },
-        [](S &s, double v) { s.dynamics.accent = v; });
+        [round2](S &s, double v) { s.dynamics.accent = round2(v); });
     add("Marcato +", "", 0, 6, 0.05,
         [](const S &s) { return s.dynamics.marcato; },
-        [](S &s, double v) { s.dynamics.marcato = v; });
+        [round2](S &s, double v) { s.dynamics.marcato = round2(v); });
     add("Tenuto +", "", 0, 6, 0.05,
         [](const S &s) { return s.dynamics.tenuto; },
-        [](S &s, double v) { s.dynamics.tenuto = v; });
+        [round2](S &s, double v) { s.dynamics.tenuto = round2(v); });
     add("Ghost notes −", "", 0, 6, 0.05,
         [](const S &s) { return s.dynamics.ghost; },
-        [](S &s, double v) { s.dynamics.ghost = v; });
+        [round2](S &s, double v) { s.dynamics.ghost = round2(v); });
+    add("Downbeat +", "", -6, 6, 0.05,
+        [](const S &s) { return s.dynamics.primaryBeatStress; },
+        [round2](S &s, double v) { s.dynamics.primaryBeatStress = round2(v); });
+    add("Beat +", "", -6, 6, 0.05,
+        [](const S &s) { return s.dynamics.beatStress; },
+        [round2](S &s, double v) { s.dynamics.beatStress = round2(v); });
+    add("Perc downbeat +", "", -6, 6, 0.05,
+        [](const S &s) { return s.dynamics.unpitchedPrimaryBeatStress; },
+        [round2](S &s, double v) { s.dynamics.unpitchedPrimaryBeatStress = round2(v); });
+    add("Perc beat +", "", -6, 6, 0.05,
+        [](const S &s) { return s.dynamics.unpitchedBeatStress; },
+        [round2](S &s, double v) { s.dynamics.unpitchedBeatStress = round2(v); });
     return doricoFields_;
   }
   juce::Slider delay_;

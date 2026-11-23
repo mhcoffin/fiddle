@@ -1,10 +1,10 @@
 # Bridge maps: section profiles, installation and project history
 
 **Workflow (2026-10-20).** Fiddle has one bridge map per section:
-strings r5, woodwinds r3, brass r3, pitched percussion r2, unpitched
-percussion r4 and, since 2026-11-11, fretted instruments r1 (all wire schema 2,
-with Dorico's note durations pinned to written length; see
-[What reaches instruments](#what-reaches-instruments)).
+strings r6, woodwinds r4, brass r4, pitched percussion r3, unpitched
+percussion r5 and fretted instruments r2 (all wire schema 2,
+with Dorico's note durations, dynamics curve, articulation deltas, and beat
+stress pinned; see [What reaches instruments](#what-reaches-instruments)).
 **Chairs → Install Playback Template** chooses the map for every chair from its
 Dorico instrument (`BridgeSections.h`), writes the maps into the Fiddle playback
 template, and pins the section revisions with the project's branch/version. Every
@@ -180,14 +180,15 @@ project and can't be pinned:
 | Switches | expression map switches before notes *(pinned at 10 ticks)* |
 | Timing | humanize start positions; humanize end positions; default unmeasured tremolo length; consider tempo changes in tremolos; in trills |
 | Dynamic curve | curve power, minimum and maximum level *(pinned linear, −8..8)* |
-| Humanize and stress | humanize written dynamic (pitched, unpitched); reset level for short consecutive gradual dynamics of the same direction; first-beat and other-beat increases (pitched, unpitched) |
+| Humanize and stress | humanize written dynamic (pitched, unpitched); reset level for short consecutive gradual dynamics of the same direction; first-beat and other-beat increases (pitched, unpitched) *(pinned at 0 since strings r6 / woodwinds r4 / brass r4 / pitched percussion r3 / unpitched percussion r5 / fretted r2)* |
 | Articulation dynamics | accents, marcato, tenuto, ghost notes *(pinned at 0)* |
 | Pitch contour | use pitch contour emphasis; scale of its effect; maximum effect on dynamics |
 | Voice balancing | use polyphonic instrument voice balancing; percentage of its effect |
 
-The bridge maps pin only the rows marked; humanization, beat stress, contour
-and voice balancing are left to the project (they act on the level, which
-Fiddle carries through).
+The bridge maps pin only the rows marked; humanization, contour and voice
+balancing are left to the project (they act on the level, which Fiddle carries
+through), while beat stress is pinned to 0 in current revisions so Fiddle owns
+it (older 15-override revisions still leave beat stress in Dorico).
 
 ## Supported compiler schemas 1 and 2
 
@@ -198,17 +199,24 @@ one conduit each, with consistent reset values. Init must set Natural and clear
 every add-on conduit. Ambiguous codes, duplicate switch IDs, conflicting map
 identities, unsupported fields/actions, inheritance, pitch/velocity filters,
 non-neutral timing/length/velocity modifiers, monophonic behavior and playback
-overrides are rejected, except one override policy: all six note-duration
-options (`timingOptions.note/staccato/staccatissimo/legato/tenuto/marcatoDurationPercent`)
+overrides are rejected, except two override policies (or none): the 15-override
+base policy — all six note-duration options
+(`timingOptions.note/staccato/staccatissimo/legato/tenuto/marcatoDurationPercent`)
 at `int: 100`, `timingOptions.alwaysTruncateAbuttingNotesOfSamePitch` at
 `bool: false`, `timingOptions.numTicksBeforeForSwitches` at `int: 10`
 (Dorico's default), and linear dynamics (`dynamicsOptions.dynamicCurveParams` at
 `string: "0.500000,1.000000,1.000000"`, `min/maxProfileLevelForPlayback` at
 `int: -8`/`int: 8`, and the accent, marcato, tenuto and ghost-note deltas at
-`double: 0`), or none. That policy marks the map's notes `dorico_pinned_playback`
-and is part of the semantic fingerprint. CC1 or velocity dynamics and note-velocity attack are
-supported. The observed base flags 0/1 are preserved as Dorico selection metadata.
-Rejection leaves the existing published project unchanged.
+`double: 0`) — and the 19-override policy that adds all four beat-stress deltas
+(`dynamicsOptions.primaryBeatStressDelta`, `beatStressDelta`,
+`unpitchedPercussionPrimaryBeatStressDelta`, `unpitchedPercussionBeatStressDelta`)
+at `double: 0` (all four or none). Both policies mark the map's notes
+`dorico_pinned_playback`; the 19-override policy also marks them
+`dorico_pinned_beat_stress` (and unpitched percussion maps mark them
+`dorico_unpitched`), and both are part of the semantic fingerprint. CC1 or
+velocity dynamics and note-velocity attack are supported. The observed base
+flags 0/1 are preserved as Dorico selection metadata. Rejection leaves the
+existing published project unchanged.
 
 **Schema 2** is declared by Init actions on KS126 and KS127 (both or neither).
 Their velocities must equal the beacon derived from `entityID:version`
@@ -349,9 +357,18 @@ play that map directly:
   land one MIDI step from what Dorico would send where the layer's curve is
   steep. Dorico sends a new dynamic's CC1 up to 7 ms after its note-on, so a
   pinned note with CC1 dynamics is held (up to 10 ms of Dorico's time, at its
-  original trigger time) until that CC1 arrives. Beat stress, humanisation,
-  pitch contour and voice balancing stay in Dorico; they act on the level, so
-  they survive the re-expression.
+  original trigger time) until that CC1 arrives. Current bridge revisions also
+  pin Dorico's four beat-stress deltas (`primaryBeatStressDelta`,
+  `beatStressDelta`, `unpitchedPercussionPrimaryBeatStressDelta`,
+  `unpitchedPercussionBeatStressDelta`) to 0 so Fiddle applies beat stress itself (from
+  Project Settings, per-layer expression-map overrides, or Lua MIDI FX via
+  `note.beat_stress`); this requires Dorico's metronome click routed to Fiddle
+  port 1, channel 1 and enabled for playback (`docs/clicks.md`), otherwise every
+  note arrives as off-beat and receives no beat stress. Older 15-override
+  revisions still leave beat stress in Dorico and receive no extra beat stress
+  from Fiddle. Humanisation, pitch
+  contour and voice balancing stay in Dorico; they act on the level, so they
+  survive the re-expression.
   Dorico's other timing options (humanisation, repeated-note truncation,
   maximum staccato duration) still apply in Dorico and are not emulated.
   Confirmed in Dorico by score test `basic-rhythm-20261029-180214` (Strings

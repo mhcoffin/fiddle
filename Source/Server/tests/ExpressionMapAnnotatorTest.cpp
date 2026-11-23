@@ -2081,6 +2081,10 @@ static void testDynamicsOverridesParse() {
     <optionsOverride><option>dynamicsOptions.maxProfileLevelForPlayback</option><value>int: 5</value></optionsOverride>
     <optionsOverride><option>dynamicsOptions.accentDynamicDelta</option><value>double: 0.6</value></optionsOverride>
     <optionsOverride><option>dynamicsOptions.ghostNoteDynamicDelta</option><value>double: 2.25</value></optionsOverride>
+    <optionsOverride><option>dynamicsOptions.primaryBeatStressDelta</option><value>double: 0.45</value></optionsOverride>
+    <optionsOverride><option>dynamicsOptions.beatStressDelta</option><value>double: 0.15</value></optionsOverride>
+    <optionsOverride><option>dynamicsOptions.unpitchedPercussionPrimaryBeatStressDelta</option><value>double: 0.55</value></optionsOverride>
+    <optionsOverride><option>dynamicsOptions.unpitchedPercussionBeatStressDelta</option><value>double: 0.2</value></optionsOverride>
   </playbackOptionsOverrides>
 </ExpressionMapDefinition></entities></expressionMapDefinitions></kScoreLibrary>)xml",
                                 parsed));
@@ -2089,6 +2093,126 @@ static void testDynamicsOverridesParse() {
   A_CHECK(d.minLevel == -5 && d.maxLevel == 5);
   A_CHECK(d.accent == 0.6 && d.ghost == 2.25);
   A_CHECK(d.marcato == 0.8 && d.tenuto == 0.0); // not overridden: project values
+  A_CHECK(d.primaryBeatStress == 0.45 && d.beatStress == 0.15);
+  A_CHECK(d.unpitchedPrimaryBeatStress == 0.55 && d.unpitchedBeatStress == 0.2);
+}
+
+static void testPinnedBeatStress() {
+  std::cout << "--- testPinnedBeatStress ---" << std::endl;
+  AnnotatorContext ctx; // project defaults: pitched +0.25/+0.10, unpitched +0.35/+0.15
+  auto em = std::make_shared<ExpressionMapData>();
+  em->combinations.push_back(TechniqueCombination{
+      .name = "Long", .techniqueIDs = {"pt.natural"},
+      .volumeType = VolumeType::kCC, .volumeCC = 1});
+  em->combinations.push_back(TechniqueCombination{
+      .name = "Short", .techniqueIDs = {"pt.staccato"},
+      .volumeType = VolumeType::kNoteVelocity});
+  ExpressionMapAnnotator ann(em);
+
+  const auto makeNote = [](const char *pt, double level, bool cc, int beat,
+                           bool pinnedBeatStress, bool unpitchedDim) {
+    auto n = pinnedNote(pt, level, cc);
+    n.set_beat_prominence(beat);
+    if (pinnedBeatStress)
+      (*n.mutable_notation_dimensions())[kPinnedBeatStressDimension] = 1.0f;
+    if (unpitchedDim)
+      (*n.mutable_notation_dimensions())[kUnpitchedBridgeDimension] = 1.0f;
+    return n;
+  };
+
+  // Baseline mf (level 0.5): off-beat has no beat stress; downbeat adds +0.25;
+  // beat adds +0.10; subdivision adds 0. Identical on CC1 and velocity.
+  const double encodedLevel = bridgeDynamicLevel(bridgeValue(0.5));
+  const int baseVal = ctx.doricoDynamics.midiValue(encodedLevel);
+  const int downbeatVal = ctx.doricoDynamics.midiValue(encodedLevel + 0.25);
+  const int beatVal = ctx.doricoDynamics.midiValue(encodedLevel + 0.10);
+  const int unpitchedDownVal = ctx.doricoDynamics.midiValue(encodedLevel + 0.35);
+  const int unpitchedBeatVal = ctx.doricoDynamics.midiValue(encodedLevel + 0.15);
+  A_CHECK(downbeatVal > beatVal && beatVal > baseVal);
+  A_CHECK(unpitchedDownVal > downbeatVal && unpitchedBeatVal > beatVal);
+
+  auto ccOff = makeNote("pt.natural", 0.5, true, 3, true, false);
+  auto ccSub = makeNote("pt.natural", 0.5, true, 2, true, false);
+  auto ccBeat = makeNote("pt.natural", 0.5, true, 1, true, false);
+  auto ccDown = makeNote("pt.natural", 0.5, true, 0, true, false);
+  ann.onNoteStart(ccOff, ctx);
+  ann.onNoteStart(ccSub, ctx);
+  ann.onNoteStart(ccBeat, ctx);
+  ann.onNoteStart(ccDown, ctx);
+  A_CHECK(ccOff.during_note_size() == 1 && ccOff.during_note(0).param2() == baseVal);
+  A_CHECK(ccSub.during_note_size() == 1 && ccSub.during_note(0).param2() == baseVal);
+  A_CHECK(ccBeat.during_note_size() == 1 && ccBeat.during_note(0).param2() == beatVal);
+  A_CHECK(ccDown.during_note_size() == 1 && ccDown.during_note(0).param2() == downbeatVal);
+
+  auto velOff = makeNote("pt.staccato", 0.5, false, 3, true, false);
+  auto velBeat = makeNote("pt.staccato", 0.5, false, 1, true, false);
+  auto velDown = makeNote("pt.staccato", 0.5, false, 0, true, false);
+  ann.onNoteStart(velOff, ctx);
+  ann.onNoteStart(velBeat, ctx);
+  ann.onNoteStart(velDown, ctx);
+  A_CHECK_EQ(static_cast<int>(velOff.start_velocity()), baseVal);
+  A_CHECK_EQ(static_cast<int>(velBeat.start_velocity()), beatVal);
+  A_CHECK_EQ(static_cast<int>(velDown.start_velocity()), downbeatVal);
+
+  // Unpitched bridge dimension uses unpitched beat-stress defaults (+0.35/+0.15).
+  auto unpDown = makeNote("pt.staccato", 0.5, false, 0, true, true);
+  auto unpBeat = makeNote("pt.staccato", 0.5, false, 1, true, true);
+  ann.onNoteStart(unpDown, ctx);
+  ann.onNoteStart(unpBeat, ctx);
+  A_CHECK_EQ(static_cast<int>(unpDown.start_velocity()), unpitchedDownVal);
+  A_CHECK_EQ(static_cast<int>(unpBeat.start_velocity()), unpitchedBeatVal);
+
+  // ctx.isUnpitched also selects unpitched beat stress (e.g. percussion map on layer).
+  AnnotatorContext unpCtx = ctx;
+  unpCtx.isUnpitched = true;
+  auto unpViaCtx = makeNote("pt.staccato", 0.5, false, 0, true, false);
+  ann.onNoteStart(unpViaCtx, unpCtx);
+  A_CHECK_EQ(static_cast<int>(unpViaCtx.start_velocity()), unpitchedDownVal);
+
+  // Legacy 15-override bridge note (no kPinnedBeatStressDimension): Fiddle adds
+  // 0 beat stress so Dorico's own beat stress isn't doubled.
+  auto legacyDown = makeNote("pt.natural", 0.5, true, 0, false, false);
+  ann.onNoteStart(legacyDown, ctx);
+  A_CHECK(legacyDown.during_note_size() == 1 && legacyDown.during_note(0).param2() == baseVal);
+
+  // Explicit script beat-stress override wins even on a legacy 15-override note,
+  // and flattening to 0 removes beat stress on a 19-override note.
+  auto legacyOverride = makeNote("pt.natural", 0.5, true, 0, false, false);
+  legacyOverride.set_has_beat_stress_override(true);
+  legacyOverride.set_beat_stress_delta(0.5);
+  ann.onNoteStart(legacyOverride, ctx);
+  A_CHECK(legacyOverride.during_note_size() == 1 &&
+          legacyOverride.during_note(0).param2() == ctx.doricoDynamics.midiValue(encodedLevel + 0.5));
+
+  auto flattened = makeNote("pt.natural", 0.5, true, 0, true, false);
+  flattened.set_has_beat_stress_override(true);
+  flattened.set_beat_stress_delta(0.0);
+  ann.onNoteStart(flattened, ctx);
+  A_CHECK(flattened.during_note_size() == 1 && flattened.during_note(0).param2() == baseVal);
+
+  // note.dynamic_delta() adds on top of beat stress on both CC and velocity.
+  auto boosted = makeNote("pt.staccato", 0.5, false, 0, true, false);
+  boosted.set_dynamic_delta(0.75);
+  ann.onNoteStart(boosted, ctx);
+  A_CHECK_EQ(static_cast<int>(boosted.start_velocity()),
+             ctx.doricoDynamics.midiValue(encodedLevel + 0.25 + 0.75));
+
+  // Expression map dynamicsOverrides beat-stress values replace project defaults.
+  auto customEm = std::make_shared<ExpressionMapData>(*em);
+  customEm->dynamicsOverrides.primaryBeatStress = 0.8;
+  ExpressionMapAnnotator customAnn(customEm);
+  auto customDown = makeNote("pt.natural", 0.5, true, 0, true, false);
+  customAnn.onNoteStart(customDown, ctx);
+  A_CHECK(customDown.during_note_size() == 1 &&
+          customDown.during_note(0).param2() == ctx.doricoDynamics.midiValue(encodedLevel + 0.8));
+
+  // PassthroughAnnotator applies beat stress and dynamic_delta on pinned notes.
+  PassthroughAnnotator passthrough;
+  auto passDown = makeNote("pt.natural", 0.5, true, 0, true, false);
+  passDown.set_dynamic_delta(0.5);
+  passthrough.onNoteStart(passDown, ctx);
+  A_CHECK(passDown.during_note_size() == 1 &&
+          passDown.during_note(0).param2() == ctx.doricoDynamics.midiValue(encodedLevel + 0.25 + 0.5));
 }
 
 static void testNoteStartSettler() {
@@ -2181,6 +2305,7 @@ void runAnnotatorTests() {
   testDoricoDynamicCurve();
   testPinnedDynamicsPerLayer();
   testDynamicsOverridesParse();
+  testPinnedBeatStress();
   testNoteStartSettler();
 
   // AnnotationRecord tests

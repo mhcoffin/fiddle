@@ -1,5 +1,6 @@
 #include "LuaPlugin.h"
 #include "NoteInspection.h"
+#include "PinnedDynamics.h"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -63,19 +64,21 @@ constexpr const char *kPrelude = R"lua(
 local error, setmetatable, tostring, type = error, setmetatable, tostring, type
 local floor, huge = math.floor, math.huge
 
-local function proxy(kind, values, writable, readonly)
+local function proxy(kind, values, writable, readonly, optional_readonly)
   return setmetatable({}, {
     __index = function(_, k)
       local v = values[k]
       if v ~= nil then return v end
       v = readonly[k]
       if v ~= nil then return v end
-      if writable[k] then return nil end
+      if writable[k] or (optional_readonly and optional_readonly[k]) then return nil end
       error(kind .. " has no field '" .. tostring(k) .. "'", 2)
     end,
     __newindex = function(_, k, v)
       if writable[k] then values[k] = v return end
-      if readonly[k] ~= nil then error(kind .. "." .. tostring(k) .. " can't be changed", 2) end
+      if readonly[k] ~= nil or (optional_readonly and optional_readonly[k]) then
+        error(kind .. "." .. tostring(k) .. " can't be changed", 2)
+      end
       error(kind .. " has no field '" .. tostring(k) .. "'", 2)
     end,
     __metatable = false,
@@ -89,7 +92,9 @@ local function check_midi(what, v)
 end
 
 local NOTE = { pitch = true, velocity = true, channel = true, start_offset_ms = true,
-  length_delta_ms = true, max_length_ms = true, drop = true, techniques = true }
+  length_delta_ms = true, max_length_ms = true, drop = true, techniques = true,
+  beat_stress = true, dynamic_delta = true }
+local NOTE_OPTIONAL_READONLY = { dynamic = true }
 
 local function make_note(values, readonly)
   local controllers = {}
@@ -107,7 +112,7 @@ local function make_note(values, readonly)
     end
     controllers[#controllers + 1] = { number, value, offset_ms or 0, anchor == "end" }
   end
-  note = proxy("note", values, NOTE, readonly)
+  note = proxy("note", values, NOTE, readonly, NOTE_OPTIONAL_READONLY)
   return note, controllers
 end
 
@@ -732,12 +737,19 @@ std::optional<LuaNoteChange> LuaPlugin::onNote(const fiddle::Note &note, const L
     return std::nullopt;
   auto &lua = *lua_;
 
+  const bool pinned = hasPinnedPlayback(note);
+  const bool unpitched = ctx.isUnpitched || isUnpitchedBridgeNote(note);
+  const double initialBeatStress =
+      PinnedDynamics::effectiveBeatStress(note, ctx.layerDynamics, unpitched);
+
   sol::table values = lua.create_table();
   values["pitch"] = static_cast<int>(note.note_number());
   values["velocity"] = static_cast<int>(note.start_velocity());
   values["channel"] = static_cast<int>(note.channel());
   values["start_offset_ms"] = 0.0;
   values["length_delta_ms"] = 0.0;
+  values["beat_stress"] = initialBeatStress;
+  values["dynamic_delta"] = note.dynamic_delta();
   values["drop"] = false;
   // The techniques the expression map will choose from.
   const auto before = collectInputTechniqueIds(note);
@@ -749,6 +761,8 @@ std::optional<LuaNoteChange> LuaPlugin::onNote(const fiddle::Note &note, const L
   sol::table readonly = lua.create_table();
   readonly["id"] = static_cast<lua_Integer>(note.id());
   readonly["beat"] = static_cast<int>(note.beat_prominence());
+  if (pinned)
+    readonly["dynamic"] = bridgeDynamicLevel(PinnedDynamics::startValue(note));
   sol::table dimensions = lua.create_table();
   for (const auto &[dimension, value] : note.notation_dimensions())
     dimensions[dimension] = value;
@@ -775,6 +789,7 @@ std::optional<LuaNoteChange> LuaPlugin::onNote(const fiddle::Note &note, const L
   LuaNoteChange change;
   std::string problem;
   double maxLength = 0;
+  double beatStress = initialBeatStress;
   const sol::object cap = values["max_length_ms"];
   const sol::object chosen = values["techniques"];
   const bool ok =
@@ -784,6 +799,8 @@ std::optional<LuaNoteChange> LuaPlugin::onNote(const fiddle::Note &note, const L
       readWhole(values, "channel", 1, 16, change.channel, problem, "note") &&
       readNumber(values, "start_offset_ms", change.startOffsetMs, problem, "note") &&
       readNumber(values, "length_delta_ms", change.lengthDeltaMs, problem, "note") &&
+      readNumber(values, "beat_stress", beatStress, problem, "note") &&
+      readNumber(values, "dynamic_delta", change.dynamicDelta, problem, "note") &&
       (cap.get_type() == sol::type::lua_nil ||
        readNumber(values, "max_length_ms", maxLength, problem, "note")) &&
       (chosen.get_type() == sol::type::table ||
@@ -794,6 +811,10 @@ std::optional<LuaNoteChange> LuaPlugin::onNote(const fiddle::Note &note, const L
   }
   change.startOffsetMs = std::clamp(change.startOffsetMs, -kLuaMaxStartOffsetMs, kLuaMaxStartOffsetMs);
   change.lengthDeltaMs = std::clamp(change.lengthDeltaMs, -kLuaMaxLengthDeltaMs, kLuaMaxLengthDeltaMs);
+  beatStress = std::clamp(beatStress, -kLuaMaxDynamicDelta, kLuaMaxDynamicDelta);
+  change.dynamicDelta = std::clamp(change.dynamicDelta, -kLuaMaxDynamicDelta, kLuaMaxDynamicDelta);
+  if (note.has_beat_stress_override() || beatStress != initialBeatStress)
+    change.beatStress = beatStress;
   if (cap.get_type() != sol::type::lua_nil)
     change.maxLengthMs = std::max(maxLength, kLuaMinNoteLengthMs);
 

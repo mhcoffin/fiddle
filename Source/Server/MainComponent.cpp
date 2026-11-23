@@ -600,6 +600,7 @@ void MainComponent::initMidiServer() {
                                 std::memory_order_relaxed);
         noteStartSettler_.setHostSampleRate(event.audio_diagnostics().sample_rate());
         scoreTestRecorder_.setSampleRate(event.audio_diagnostics().sample_rate());
+        metronomeTracker_.setSampleRate(event.audio_diagnostics().sample_rate());
         safeCallAsync([this, data = event.audio_diagnostics(), receivedMs] {
           returnDiagnostics_ = data;
           returnDiagnosticsReceivedMs_ = receivedMs;
@@ -633,6 +634,8 @@ void MainComponent::initMidiServer() {
             auto rate = event.transport().has_sample_rate()
                             ? event.transport().sample_rate()
                             : hostSampleRate_.load(std::memory_order_relaxed);
+            if (rate > 0.0)
+              metronomeTracker_.setSampleRate(rate);
             if (rate <= 0.0) rate = mixer_.sampleRate();
             const auto startSeconds =
                 rate > 0.0 ? double(event.host_sample_position()) / rate : 0.0;

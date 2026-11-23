@@ -211,7 +211,16 @@ def written_durations(spec):
                               "ENTITY_ID": f"xmap.user.Fiddle.Orchestral{section}.r3"})
 
 
-# r1 (schema-1 inspection) and r2 artifacts are frozen; r3 is current.
+def pinned_beat_stress(spec):
+    """r3 with Dorico's four beat-stress options pinned to 0 (Fiddle-owned)."""
+    section = spec.SECTION
+    return SimpleNamespace(**{**vars(written_durations(spec)), "REVISION": 4, "PINNED_BEAT_STRESS": True,
+                              "NAME": f"Fiddle Bridge - Orchestral {section} r4 (host test)",
+                              "ENTITY_ID": f"xmap.user.Fiddle.Orchestral{section}.r4"})
+
+
+# r1-r3 artifacts are frozen; r4 is current.
 SCHEMA2 = {key: schema2(spec) for key, spec in PROFILES.items()}
-CURRENT = {key: written_durations(spec) for key, spec in PROFILES.items()}
-REVISIONS = {1: PROFILES, 2: SCHEMA2, 3: CURRENT}
+WRITTEN = {key: written_durations(spec) for key, spec in PROFILES.items()}
+CURRENT = {key: pinned_beat_stress(spec) for key, spec in PROFILES.items()}
+REVISIONS = {1: PROFILES, 2: SCHEMA2, 3: WRITTEN, 4: CURRENT}

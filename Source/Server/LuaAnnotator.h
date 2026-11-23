@@ -50,6 +50,11 @@ public:
     note.set_note_number(static_cast<uint32_t>(change->pitch));
     note.set_start_velocity(static_cast<uint32_t>(change->velocity));
     note.set_channel(static_cast<uint32_t>(change->channel));
+    if (change->beatStress) {
+      note.set_has_beat_stress_override(true);
+      note.set_beat_stress_delta(*change->beatStress);
+    }
+    note.set_dynamic_delta(change->dynamicDelta);
     if (change->techniques)
       setInputTechniqueIds(note, *change->techniques);
     for (const auto &controller : change->controllers) {
@@ -163,6 +168,8 @@ private:
     lua.timeMs = ctx.currentTimeMs;
     lua.tempoBpm = ctx.tempoBpm;
     lua.tonalContext = ctx.tonalContext;
+    lua.layerDynamics = ctx.layerDynamics.value_or(ctx.doricoDynamics);
+    lua.isUnpitched = ctx.isUnpitched;
     return lua;
   }
 

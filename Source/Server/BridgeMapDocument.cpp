@@ -179,6 +179,7 @@ std::shared_ptr<const BridgeMapDocument> BridgeMapDocument::compile(
     // applies its own durations, switch lead and dynamics.
     const auto *overrides = map->getChildByName("playbackOptionsOverrides");
     const bool pinnedPlayback = overrides && overrides->getNumChildElements() > 0;
+    bool pinnedBeatStress = false;
     if (pinnedPlayback) {
       std::map<juce::String, juce::String> required;
       for (const auto *name : durationOptionNames()) required[name] = "int:100";
@@ -189,20 +190,36 @@ std::shared_ptr<const BridgeMapDocument> BridgeMapDocument::compile(
       required[kMaxDynamicLevelOption] = "int:" + juce::String(kBridgeDynamicsMaxLevel);
       for (const auto *delta : {kAccentDeltaOption, kMarcatoDeltaOption, kTenutoDeltaOption, kGhostDeltaOption})
         required[delta] = "double:0";
+      std::map<juce::String, juce::String> optionalBeatStress;
+      for (const auto *opt : {kPrimaryBeatStressOption, kBeatStressOption,
+                              kUnpitchedPrimaryBeatStressOption, kUnpitchedBeatStressOption})
+        optionalBeatStress[opt] = "double:0";
       std::set<juce::String> pinned;
+      std::set<juce::String> pinnedStress;
       for (const auto *row : overrides->getChildIterator()) {
         require(row->hasTagName("optionsOverride"), "Invalid playback override");
         fields(*row, "option value");
         const auto option = text(*row, "option");
-        const auto expected = required.find(option);
-        require(expected != required.end(), "Unsupported bridge playback override: " + option);
-        require(text(*row, "value").removeCharacters(" ") == expected->second,
-                "Bridge playback override " + option + " must be " + expected->second);
-        require(pinned.insert(option).second, "Duplicate playback override: " + option);
+        const auto value = text(*row, "value").removeCharacters(" ");
+        if (const auto expected = required.find(option); expected != required.end()) {
+          require(value == expected->second,
+                  "Bridge playback override " + option + " must be " + expected->second);
+          require(pinned.insert(option).second, "Duplicate playback override: " + option);
+        } else if (const auto expectedStress = optionalBeatStress.find(option);
+                   expectedStress != optionalBeatStress.end()) {
+          require(value == expectedStress->second,
+                  "Bridge playback override " + option + " must be " + expectedStress->second);
+          require(pinnedStress.insert(option).second, "Duplicate playback override: " + option);
+        } else {
+          require(false, "Unsupported bridge playback override: " + option);
+        }
       }
       require(pinned.size() == required.size(),
               "Pin all six note-duration options to 100%, same-pitch truncation off, "
               "switch lead to 10 ticks and linear dynamics, or none");
+      require(pinnedStress.empty() || pinnedStress.size() == optionalBeatStress.size(),
+              "Pin all four beat-stress options to 0, or none");
+      pinnedBeatStress = !pinnedStress.empty();
     }
     auto result = std::make_shared<BridgeMapDocument>();
     result->sourceXml = xml; result->entityId = text(*map, "entityID"); result->name = text(*map, "name");
@@ -245,7 +262,9 @@ std::shared_ptr<const BridgeMapDocument> BridgeMapDocument::compile(
                  + " id=" + result->entityId + " version=" + juce::String(result->revision)
                  + " multi=" + text(*map, "allowMultipleNotesAtSamePitch"));
     compiled->pinnedPlayback = pinnedPlayback;
+    compiled->pinnedBeatStress = pinnedBeatStress;
     if (pinnedPlayback) semantic.add("playback=pinned");
+    if (pinnedBeatStress) semantic.add("beatStress=pinned");
     CompiledBridgeMap::Dimension base; base.number = 102;
     std::set<std::string> vocabulary;
     std::set<juce::String> switchIds;

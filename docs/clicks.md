@@ -28,11 +28,11 @@ minutes.
 
 Fiddle's tempo (`MetronomeTempoTracker`) and every note's beat prominence
 (`NoteStreamTracker`, a script's `note.beat`) come from these clicks. A note
-takes the strength of a click within about 50 ms of it, else 3 (off the
-beat). The click and a note on the same beat reach the plugin at the same
-sample position; the plugin passes the click on before the other events
-there (`HostMidiBlock::putClicksFirst`), so the beat is known when the note
-arrives. A
+takes the strength of a click within 15% of the current beat (clamped between
+5 ms and 25 ms at the host sample rate), else 3 (off the beat). The click and
+a note on the same beat reach the plugin at the same sample position; the
+plugin passes the click on before the other events there
+(`HostMidiBlock::putClicksFirst`), so the beat is known when the note arrives. A
 trace of a 2026-11-22 playthrough found every on-beat note at exactly its
 click's position, and the click already received in every case.
 

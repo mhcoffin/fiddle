@@ -858,6 +858,10 @@ void MixerModel::routeAnnotatedNoteOn(int port, int channel, fiddle::Note &input
     ctx.doricoDurationPercents = doricoDurationPercents();
     ctx.doricoSwitchLeadTicks = doricoSwitchLeadTicks_.load(std::memory_order_relaxed);
     ctx.doricoDynamics = doricoDynamics();
+    ctx.layerDynamics = strip->expressionMap
+                            ? strip->expressionMap->dynamicsOverrides.over(ctx.doricoDynamics)
+                            : ctx.doricoDynamics;
+    ctx.isUnpitched = strip->percussionMap != nullptr;
     strip->annotator->onNoteStart(note, ctx);
     // A switch's millisecondsBefore moves the note and its MIDI earlier.
     const double startMs = triggerTimeMs + strip->annotator->noteStartOffsetMs();

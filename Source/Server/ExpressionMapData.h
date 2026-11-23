@@ -215,6 +215,8 @@ struct DynamicsOverrides {
   std::optional<std::array<double, 3>> curve; // midpoint, lower, upper power
   std::optional<int> minLevel, maxLevel;
   std::optional<double> accent, marcato, tenuto, ghost;
+  std::optional<double> primaryBeatStress, beatStress;
+  std::optional<double> unpitchedPrimaryBeatStress, unpitchedBeatStress;
 
   DoricoDynamics over(DoricoDynamics project) const {
     if (curve) {
@@ -228,6 +230,11 @@ struct DynamicsOverrides {
     project.marcato = marcato.value_or(project.marcato);
     project.tenuto = tenuto.value_or(project.tenuto);
     project.ghost = ghost.value_or(project.ghost);
+    project.primaryBeatStress = primaryBeatStress.value_or(project.primaryBeatStress);
+    project.beatStress = beatStress.value_or(project.beatStress);
+    project.unpitchedPrimaryBeatStress =
+        unpitchedPrimaryBeatStress.value_or(project.unpitchedPrimaryBeatStress);
+    project.unpitchedBeatStress = unpitchedBeatStress.value_or(project.unpitchedBeatStress);
     return project;
   }
 };

@@ -71,7 +71,7 @@ class Fretted(unittest.TestCase):
         header = (ROOT / "Source/Server/BridgeSections.h").read_text()
         stems = re.findall(r'\{"(instrument\.[^"]+)", BridgeSection::Fretted\}', header)
         self.assertEqual(stems, STEMS)
-        self.assertIn('"Fiddle-Fretted-r1.doricolib"', header)
+        self.assertIn('"Fiddle-Fretted-r2.doricolib"', header)
 
 
 if __name__ == "__main__":

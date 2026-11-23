@@ -72,9 +72,13 @@ PITCHED_PERCUSSION = SimpleNamespace(
     EXTRA_MUTEX_GROUPS=[], EXCLUSIONS={}, FAMILY_EXCLUSIONS=FAMILY_EXCLUSIONS,
 )
 
-# r1 is frozen; r2 pins Dorico's note-duration options to 100% (written lengths).
+# r1 and r2 are frozen; r3 pins Dorico's four beat-stress options to 0.
 PITCHED_PERCUSSION_R2 = SimpleNamespace(**{
     **vars(PITCHED_PERCUSSION), "REVISION": 2, "WRITTEN_DURATIONS": True,
     "NAME": "Fiddle Bridge - Orchestral Pitched Percussion r2 (host test)",
     "ENTITY_ID": "xmap.user.Fiddle.OrchestralPitchedPercussion.r2"})
-REVISIONS = [PITCHED_PERCUSSION, PITCHED_PERCUSSION_R2]
+PITCHED_PERCUSSION_R3 = SimpleNamespace(**{
+    **vars(PITCHED_PERCUSSION_R2), "REVISION": 3, "PINNED_BEAT_STRESS": True,
+    "NAME": "Fiddle Bridge - Orchestral Pitched Percussion r3 (host test)",
+    "ENTITY_ID": "xmap.user.Fiddle.OrchestralPitchedPercussion.r3"})
+REVISIONS = [PITCHED_PERCUSSION, PITCHED_PERCUSSION_R2, PITCHED_PERCUSSION_R3]

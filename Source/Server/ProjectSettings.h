@@ -72,6 +72,9 @@ struct ProjectSettings {
       stream << d.midpoint << ' ' << d.lowerPower << ' ' << d.upperPower << ' ' << d.minLevel << ' '
              << d.maxLevel << ' ' << d.accent << ' ' << d.marcato << ' ' << d.tenuto << ' '
              << d.ghost << '\n';
+      if (!d.hasDefaultBeatStress())
+        stream << d.primaryBeatStress << ' ' << d.beatStress << ' '
+               << d.unpitchedPrimaryBeatStress << ' ' << d.unpitchedBeatStress << '\n';
     }
     return stream.str();
   }
@@ -127,8 +130,23 @@ struct ProjectSettings {
         if (stream >> d.midpoint >> d.lowerPower >> d.upperPower >> d.minLevel >> d.maxLevel >>
                 d.accent >> d.marcato >> d.tenuto >> d.ghost &&
             d.midpoint > 0 && d.midpoint < 1 && d.lowerPower > 0 && d.upperPower > 0 &&
-            d.minLevel < d.maxLevel)
+            d.minLevel < d.maxLevel) {
+          double primary = d.primaryBeatStress, beat = d.beatStress;
+          double unpitchedPrimary = d.unpitchedPrimaryBeatStress,
+                 unpitchedBeat = d.unpitchedBeatStress;
+          const auto validStress = [](double v) {
+            return std::isfinite(v) && v >= -6.0 && v <= 6.0;
+          };
+          if (stream >> primary >> beat >> unpitchedPrimary >> unpitchedBeat &&
+              validStress(primary) && validStress(beat) &&
+              validStress(unpitchedPrimary) && validStress(unpitchedBeat)) {
+            d.primaryBeatStress = primary;
+            d.beatStress = beat;
+            d.unpitchedPrimaryBeatStress = unpitchedPrimary;
+            d.unpitchedBeatStress = unpitchedBeat;
+          }
           settings.doricoDynamics = d;
+        }
       }
       return settings;
     }

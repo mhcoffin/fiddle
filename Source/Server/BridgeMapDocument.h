@@ -39,6 +39,8 @@ struct CompiledBridgeMap {
   int revision = 0;
   // Dorico's playback options are pinned (see kPinnedPlaybackDimension).
   bool pinnedPlayback = false;
+  // Dorico's four beat-stress options are also pinned to 0 (see kPinnedBeatStressDimension).
+  bool pinnedBeatStress = false;
   // Unpitched sections: the library's percussion map exists so Dorico plays
   // (and sustains rolls); every technique still arrives through the
   // dimensions above, and the chair names the instrument. A note on a pitch
@@ -214,6 +216,10 @@ public:
     }
     if (map_->pinnedPlayback)
       (*note.mutable_notation_dimensions())[kPinnedPlaybackDimension] = 1.0f;
+    if (map_->pinnedBeatStress)
+      (*note.mutable_notation_dimensions())[kPinnedBeatStressDimension] = 1.0f;
+    if (map_->hasPercussionMap)
+      (*note.mutable_notation_dimensions())[kUnpitchedBridgeDimension] = 1.0f;
     diagnostics_.lastWithheld = Withheld::None;
     return Withheld::None;
   }

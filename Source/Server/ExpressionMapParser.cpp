@@ -301,6 +301,11 @@ static bool parseDefinition(const juce::XmlElement *mapDef,
       else if (option == kMarcatoDeltaOption) dynamics.marcato = number;
       else if (option == kTenutoDeltaOption) dynamics.tenuto = number;
       else if (option == kGhostDeltaOption) dynamics.ghost = number;
+      else if (option == kPrimaryBeatStressOption) dynamics.primaryBeatStress = number;
+      else if (option == kBeatStressOption) dynamics.beatStress = number;
+      else if (option == kUnpitchedPrimaryBeatStressOption)
+        dynamics.unpitchedPrimaryBeatStress = number;
+      else if (option == kUnpitchedBeatStressOption) dynamics.unpitchedBeatStress = number;
       const int val = static_cast<int>(number);
       if (option == kSwitchLeadOption)
         result.timingOptions.switchLeadTicks = std::clamp(val, 0, kMaxSwitchLeadTicks);

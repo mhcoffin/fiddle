@@ -65,13 +65,29 @@ struct DoricoDynamics {
   int minLevel = -6, maxLevel = 6;
   // Level added to accented, marcato, tenuto notes; subtracted for ghost notes.
   double accent = 0.5, marcato = 0.8, tenuto = 0.0, ghost = 2.5;
+  // Level added to notes on strong (downbeat) and other main beats when the
+  // bridge map pins Dorico's beat-stress options to 0 (Dorico factory defaults:
+  // pitched +0.25/+0.10, unpitched +0.35/+0.15 dynamic levels).
+  double primaryBeatStress = 0.25, beatStress = 0.10;
+  double unpitchedPrimaryBeatStress = 0.35, unpitchedBeatStress = 0.15;
 
   bool operator==(const DoricoDynamics &o) const {
     return midpoint == o.midpoint && lowerPower == o.lowerPower && upperPower == o.upperPower &&
            minLevel == o.minLevel && maxLevel == o.maxLevel && accent == o.accent &&
-           marcato == o.marcato && tenuto == o.tenuto && ghost == o.ghost;
+           marcato == o.marcato && tenuto == o.tenuto && ghost == o.ghost &&
+           primaryBeatStress == o.primaryBeatStress && beatStress == o.beatStress &&
+           unpitchedPrimaryBeatStress == o.unpitchedPrimaryBeatStress &&
+           unpitchedBeatStress == o.unpitchedBeatStress;
   }
   bool operator!=(const DoricoDynamics &o) const { return !(*this == o); }
+
+  bool hasDefaultBeatStress() const {
+    const DoricoDynamics defaults;
+    return primaryBeatStress == defaults.primaryBeatStress &&
+           beatStress == defaults.beatStress &&
+           unpitchedPrimaryBeatStress == defaults.unpitchedPrimaryBeatStress &&
+           unpitchedBeatStress == defaults.unpitchedBeatStress;
+  }
 
   /// The 7-bit value (1..127) Dorico sends for a level.
   int midiValue(double level) const {
@@ -92,12 +108,23 @@ struct DoricoDynamics {
     if (techniques.count("pt.ghostNote")) delta -= ghost;
     return delta;
   }
+
+  /// Level added for a note's beat prominence (0 = downbeat, 1 = other main
+  /// beat; subdivisions and off-beats get 0, matching Dorico 5/6).
+  double beatStressDelta(int beatProminence, bool unpitched = false) const {
+    if (beatProminence == 0)
+      return unpitched ? unpitchedPrimaryBeatStress : primaryBeatStress;
+    if (beatProminence == 1)
+      return unpitched ? unpitchedBeatStress : beatStress;
+    return 0.0;
+  }
 };
 
 /// Bridge maps pin a linear curve over this range and no articulation deltas,
 /// so a received value maps back to its level exactly (one 7-bit step is
 /// 1/7.9 level). The range is wider than ffffff..pppppp so the effects left
-/// to Dorico (beat stress, humanisation, contour emphasis) are not clipped.
+/// to Dorico (humanisation, contour emphasis, and beat stress on legacy
+/// 15-override bridges) are not clipped.
 inline constexpr int kBridgeDynamicsMinLevel = -8, kBridgeDynamicsMaxLevel = 8;
 
 /// The level a pinned bridge's CC1 or velocity value stands for.
@@ -114,6 +141,12 @@ inline constexpr const char *kAccentDeltaOption = "dynamicsOptions.accentDynamic
 inline constexpr const char *kMarcatoDeltaOption = "dynamicsOptions.marcatoDynamicDelta";
 inline constexpr const char *kTenutoDeltaOption = "dynamicsOptions.tenutoDynamicDelta";
 inline constexpr const char *kGhostDeltaOption = "dynamicsOptions.ghostNoteDynamicDelta";
+inline constexpr const char *kPrimaryBeatStressOption = "dynamicsOptions.primaryBeatStressDelta";
+inline constexpr const char *kBeatStressOption = "dynamicsOptions.beatStressDelta";
+inline constexpr const char *kUnpitchedPrimaryBeatStressOption =
+    "dynamicsOptions.unpitchedPercussionPrimaryBeatStressDelta";
+inline constexpr const char *kUnpitchedBeatStressOption =
+    "dynamicsOptions.unpitchedPercussionBeatStressDelta";
 
 /// The project's copy of the Dorico playback options Fiddle applies itself.
 struct DoricoPlaybackSettings {
@@ -127,5 +160,12 @@ struct DoricoPlaybackSettings {
 /// dynamics on a linear curve (kBridgeDynamics*Level) without articulation
 /// deltas.
 inline constexpr const char *kPinnedPlaybackDimension = "dorico_pinned_playback";
+
+/// Note dimension set on notes whose bridge map also pins Dorico's four
+/// beat-stress options to 0 so Fiddle applies beat emphasis per layer.
+inline constexpr const char *kPinnedBeatStressDimension = "dorico_pinned_beat_stress";
+
+/// Note dimension set on notes decoded by an unpitched percussion bridge map.
+inline constexpr const char *kUnpitchedBridgeDimension = "dorico_unpitched";
 
 } // namespace fiddle

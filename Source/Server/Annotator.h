@@ -8,17 +8,11 @@
 #include "midi_event.pb.h"
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace fiddle {
-
-/// Whether Dorico sent this note at its written length: its bridge map pins
-/// Dorico's note-duration playback options to 100%.
-inline bool hasPinnedPlayback(const fiddle::Note &note) {
-  const auto it = note.notation_dimensions().find(kPinnedPlaybackDimension);
-  return it != note.notation_dimensions().end() && it->second > 0.5f;
-}
 
 /// Note-off shift (ms) that makes the received duration `factor` times as long.
 inline double scaledDurationAdjustMs(const fiddle::Note &note, double factor,
@@ -40,6 +34,11 @@ struct AnnotatorContext {
   int doricoSwitchLeadTicks = kDoricoDefaultSwitchLeadTicks;
   /// The project's Dorico dynamics options.
   DoricoDynamics doricoDynamics;
+  /// Resolved dynamics for this layer (expression map overrides over
+  /// doricoDynamics), when known. Falls back to doricoDynamics when unset.
+  std::optional<DoricoDynamics> layerDynamics;
+  /// True when this layer plays an unpitched percussion instrument.
+  bool isUnpitched = false;
 
   /// Currently active notes across all strips (read-only snapshot).
   const std::vector<fiddle::Note> *activeNotes = nullptr;
@@ -171,9 +170,10 @@ public:
     if (!pinned_)
       return;
     const bool controller = note.dynamics_mode() == fiddle::Note::CC;
+    const bool unpitched = ctx.isUnpitched || isUnpitchedBridgeNote(note);
     PinnedDynamics::apply(note, dynamics_, collectInputTechniqueIds(note), !controller,
                           controller ? std::vector<int>{1} : std::vector<int>{}, 1.0f,
-                          ctx.sampleRate);
+                          ctx.sampleRate, unpitched);
   }
   /// A note sent at written length still gets the project's Dorico duration
   /// option, as Dorico would have applied it.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DoricoPlaybackOptions.h"
 #include "TonalContext.h"
 #include "midi_event.pb.h"
 #include <atomic>
@@ -65,6 +66,8 @@ struct LuaContext {
   double timeMs = 0.0;     // Fiddle's clock: only differences mean anything
   double tempoBpm = 120.0;
   TonalContext tonalContext;
+  DoricoDynamics layerDynamics;
+  bool isUnpitched = false;
 };
 
 /// What on_note did to a note, checked and clamped (docs/lua-scripts.md,
@@ -74,6 +77,11 @@ struct LuaNoteChange {
   int pitch = 60, velocity = 100, channel = 1;
   double startOffsetMs = 0.0, lengthDeltaMs = 0.0;
   double maxLengthMs = -1.0; // none
+  /// Set when the script wrote a different note.beat_stress (or the note
+  /// already carried an override from an earlier script).
+  std::optional<double> beatStress;
+  /// Cumulative note.dynamic_delta in Dorico dynamic levels.
+  double dynamicDelta = 0.0;
   /// The note's techniques ("pt.staccato") when the script changed them.
   std::optional<std::set<std::string>> techniques;
   /// note:cc(), relative to the note's start or end.
@@ -91,10 +99,11 @@ struct LuaControllerChange {
   int number = 0, value = 0, channel = 1;
 };
 
-/// Limits on what a script asks of a note's timing (docs/lua-scripts.md).
+/// Limits on what a script asks of a note's timing and dynamics (docs/lua-scripts.md).
 inline constexpr double kLuaMaxStartOffsetMs = 500.0;
 inline constexpr double kLuaMaxLengthDeltaMs = 10000.0;
 inline constexpr double kLuaMinNoteLengthMs = 10.0;
+inline constexpr double kLuaMaxDynamicDelta = 12.0;
 
 /**
  * A single Lua plugin instance. Owns an isolated Lua VM (sol::state).
