@@ -30,26 +30,26 @@ reach it through its own `localhost`.
 Run from the repository root. `--port` must come before the script.
 
 ```bash
-node .agent/skills/fiddle-webview-bridge/scripts/validate-webview.js "document.title"
-node .agent/skills/fiddle-webview-bridge/scripts/validate-webview.js --port 9224 "<JS>"
+node .agents/skills/fiddle-webview-bridge/scripts/validate-webview.js "document.title"
+node .agents/skills/fiddle-webview-bridge/scripts/validate-webview.js --port 9224 "<JS>"
 ```
 
 Examples:
 
 ```bash
 # Count mixer strips
-node .agent/skills/fiddle-webview-bridge/scripts/validate-webview.js \
+node .agents/skills/fiddle-webview-bridge/scripts/validate-webview.js \
   "document.querySelectorAll('.mixer-strip').length"
 
 # Open History, wait for it to load, then query it
-node .agent/skills/fiddle-webview-bridge/scripts/validate-webview.js \
+node .agents/skills/fiddle-webview-bridge/scripts/validate-webview.js \
   "window.__JUCE__.backend.openHistoryWindow(); 'OK'"
 sleep 4
-node .agent/skills/fiddle-webview-bridge/scripts/validate-webview.js --port 9224 \
+node .agents/skills/fiddle-webview-bridge/scripts/validate-webview.js --port 9224 \
   "Array.from(document.querySelectorAll('.timestamp')).map(e => e.textContent.trim()).join(' | ')"
 
 # Click, then read the result in a separate call so the UI can update
-node .agent/skills/fiddle-webview-bridge/scripts/validate-webview.js \
+node .agents/skills/fiddle-webview-bridge/scripts/validate-webview.js \
   "document.querySelector('.branch-btn').click(); 'Clicked'"
 ```
 

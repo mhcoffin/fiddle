@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Commit-review stamp for the staged diff. See .claude/skills/commit-review/SKILL.md.
+# Commit-review stamp for the staged diff. See .agents/skills/commit-review/SKILL.md.
 #
 #   bash scripts/commit-review.sh stamp "<note>"   record that the staged diff passed review
 #   bash scripts/commit-review.sh check            exit 0 if the staged diff is stamped (or empty)

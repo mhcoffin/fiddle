@@ -1,6 +1,6 @@
 ---
 name: commit-review
-description: Get the staged diff reviewed by the other model before every Fiddle commit (Opus 5.5 commits are reviewed by Gemini 4 Neon, Neon commits by Opus 5.5), handle its findings, and stamp the diff so the commit hook lets the commit through. Use before any git commit in this repo.
+description: Get the staged diff reviewed by another model before every Fiddle commit (Opus 5.5 and GPT/Codex commits are reviewed by Gemini 4 Neon; Neon commits by Opus 5.5), handle its findings, and stamp the diff so the commit hook lets the commit through. Use before any git commit in this repo.
 ---
 
 # Cross-model review before every commit
@@ -13,6 +13,7 @@ top-level agent making the commit:
 | --- | --- | --- | --- |
 | Claude Opus 5.5 | Gemini 4 Neon, high | `{providerInstanceId: "antigravity", model: "gemini-4-neon", options: {thinking_level: "high"}}` | `Reviewed-by: gemini-4-neon (high)` |
 | Gemini 4 Neon | Claude Opus 5.5, high | `{providerInstanceId: "claudeAgent", model: "claude-opus-5-5", options: {effort: "high"}}` | `Reviewed-by: claude-opus-5-5 (high)` |
+| GPT / Codex | Gemini 4 Neon, high | `{providerInstanceId: "antigravity", model: "gemini-4-neon", options: {thinking_level: "high"}}` | `Reviewed-by: gemini-4-neon (high)` |
 
 If you are some other model, ask the user who should review. Don't substitute
 a different reviewer, or skip the review, because the right one is
@@ -20,25 +21,23 @@ unavailable: tell the user.
 
 The git hook `.githooks/prepare-commit-msg` refuses an agent's commit unless
 what git is about to commit matches a passed-review stamp. It treats a shell
-as an agent's when `CLAUDECODE=1` (Claude Code) or `ANTIGRAVITY_AGENT=1`
-(Antigravity) is set. It checks the index actually being committed, so
-`commit -a` or a pathspec commit that picks up unreviewed changes is refused,
-and `--no-verify` doesn't skip it. Commits the user types in a terminal pass.
-A SessionStart hook in `.claude/settings.json` sets
-`git config core.hooksPath .githooks`; on a fresh clone, run that once by hand
-if commits aren't being checked.
+as an agent's when `CLAUDECODE=1` (Claude Code), `ANTIGRAVITY_AGENT=1`
+(Antigravity), or `CODEX_THREAD_ID` / `CODEX_CI` (Codex) is set. It checks the
+index actually being committed, so `commit -a` or a pathspec commit that picks
+up unreviewed changes is refused, and `--no-verify` doesn't skip it. Commits
+the user types in a terminal pass. A SessionStart hook in `.claude/settings.json`
+sets `git config core.hooksPath .githooks`; on a fresh clone, run that once by
+hand if commits aren't being checked.
 
-A Neon session in T3 Code is not given the repo's instruction files
-(CLAUDE.md, `.agent/rules/`). As of 2026-11-23, an Antigravity agent there
-started in the attachments folder with none of them loaded. For Neon, the
-hook's refusal message, which points here, is what enforces this procedure.
-`.agent/rules/commit-review.md` covers Antigravity hosts that do load
-workspace rules.
+Shared repo rules live in `AGENTS.md` (imported by `CLAUDE.md` via `@AGENTS.md`,
+and surfaced to Neon in T3 Code via `.gemini/skills/fiddle-repo-rules/SKILL.md`
+alongside this skill in `.agents/skills/`).
 
 ## Steps
 
-1. **Build and test** as CLAUDE.md says (`pnpm build` before `cmake --build`
-   when UI files changed; `bash scripts/test.sh`). Review comes after green tests.
+1. **Build and test** as `AGENTS.md` says (`./fiddle.sh build` or `pnpm build`
+   before `cmake --build` when UI files changed; `bash scripts/test.sh`). Review
+   comes after green tests.
 2. **Stage exactly this commit's files** with `git add <paths>`. Never
    `git add -A`: the repo has untracked scratch files. Check
    `git diff --cached --stat`. Later, commit with a plain `git commit` (no

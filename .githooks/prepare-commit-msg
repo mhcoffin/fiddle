@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # Refuse an agent's commit unless what is being committed passed a
-# cross-model review (Opus 5.5 commits reviewed by Gemini 4 Neon, Neon commits
-# by Opus 5.5). See .claude/skills/commit-review/SKILL.md.
+# cross-model review (Opus 5.5 and GPT/Codex commits reviewed by Gemini 4 Neon;
+# Neon commits by Opus 5.5). See .agents/skills/commit-review/SKILL.md.
 #
 # - Runs at commit time against the index git is committing (GIT_INDEX_FILE),
 #   so `git add … && git commit`, `commit -a` and pathspec commits are checked
 #   on what they really commit.
 # - prepare-commit-msg is not skipped by --no-verify.
-# - Only agent commits are checked: Claude Code sets CLAUDECODE=1 and
-#   Antigravity sets ANTIGRAVITY_AGENT=1 in their shells. Commits you type in
-#   your own terminal pass.
+# - Only agent commits are checked: Claude Code sets CLAUDECODE=1, Antigravity
+#   sets ANTIGRAVITY_AGENT=1, and Codex sets CODEX_THREAD_ID / CODEX_CI in
+#   their shells. Commits you type in your own terminal pass.
 # Installed by `git config core.hooksPath .githooks` (a SessionStart hook in
 # .claude/settings.json does this).
 
-[ -n "${CLAUDECODE:-}" ] || [ -n "${ANTIGRAVITY_AGENT:-}" ] || exit 0
+[ -n "${CLAUDECODE:-}" ] || [ -n "${ANTIGRAVITY_AGENT:-}" ] || [ -n "${CODEX_THREAD_ID:-}" ] || [ -n "${CODEX_CI:-}" ] || exit 0
 
 # No exemption for merges: git also labels conflicted cherry-pick and revert
 # continuations "merge", and a conflict resolution is new, unreviewed content.
@@ -21,9 +21,9 @@
 if ! bash scripts/commit-review.sh check; then
   cat >&2 <<'MSG'
 Fiddle: commit refused. What is being committed has no passed review.
-Opus 5.5 commits are reviewed by Gemini 4 Neon (high); Neon commits by
-Opus 5.5 (high). Follow .claude/skills/commit-review/SKILL.md: stage the
-commit's files, get the review, fix or rebut its findings, then
+Opus 5.5 and GPT/Codex commits are reviewed by Gemini 4 Neon (high); Neon
+commits by Opus 5.5 (high). Follow .agents/skills/commit-review/SKILL.md:
+stage the commit's files, get the review, fix or rebut its findings, then
 `bash scripts/commit-review.sh stamp "<note>"` and commit the staged index as is.
 Anything staged or changed after the stamp (including commit -a or a
 pathspec commit picking up other changes) needs a new review.

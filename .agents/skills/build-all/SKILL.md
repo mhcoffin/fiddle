@@ -25,7 +25,7 @@ incremental and do not launch the app or install the plugin.
 ## Tests
 
 ```sh
-./scripts/test.sh
+bash scripts/test.sh
 ```
 
 See `docs/automated-testing.md` for labels and browser regressions.

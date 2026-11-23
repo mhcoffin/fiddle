@@ -63,8 +63,8 @@ project from the window, or reapply the template and save.
   bindings, bridge state, and each failed, missing and extra note with what
   was expected and what arrived. `--note N` adds that note's checks and the
   MIDI around it; `--list [test ID]` lists recent runs.
-- The project skill `score-test-run` (`.claude/skills/score-test-run`) tells
-  Claude how to read a run and find the cause; it starts when you give Claude
+- The project skill `score-test-run` (`.agents/skills/score-test-run`) tells
+  agents how to read a run and find the cause; it starts when you give an agent
   a run ID.
 - The Fiddle MCP server has the same as `fiddle_list_score_test_runs` and
   `fiddle_get_score_test_run` (read from disk; Fiddle need not be running).
