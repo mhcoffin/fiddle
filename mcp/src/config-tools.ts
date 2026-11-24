@@ -417,4 +417,24 @@ export function registerConfigTools(server: McpServer): void {
     callFiddleTool('inserts.remove', defined({
       targetType: target_type, targetId: target_id, slotId: slot_id
     })));
+
+  // ── Read-only diagnostics ──────────────────────────────────────────────
+
+  server.registerTool('fiddle_get_audio_diagnostics', {
+    title: 'Get audio diagnostics',
+    description: 'Get live audio performance and return-path diagnostics (CPU/plug-in load, per-plug-in timings, overruns, xruns, underruns, render-ahead state, safety mutes, dropped MIDI events, effective/requested playback delay).',
+    annotations: readOnly
+  }, async () => callFiddleTool('diagnostics.audio'));
+
+  server.registerTool('fiddle_get_note_annotations', {
+    title: 'Get note annotations',
+    description: 'Get recent per-note expression-map / articulation / dynamics / keyswitch diagnostic records buffered on a layer (up to 64 most recent notes, oldest first).',
+    inputSchema: z.object({
+      layer_id: z.string().min(1).describe('Stable layer ID from fiddle_get_mixer'),
+      limit: z.number().int().min(1).max(64).optional()
+        .describe('Return only the most recent N buffered notes (1..64; omit for all)')
+    }),
+    annotations: readOnly
+  }, async ({ layer_id, limit }) =>
+    callFiddleTool('diagnostics.notes', defined({ layerId: layer_id, limit })));
 }

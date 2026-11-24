@@ -235,6 +235,8 @@ AgentControlServer::Response MainComponent::handleAgentControlRequest(
       {"inserts.add", member(&MainComponent::agentAddInsert)},
       {"inserts.update", member(&MainComponent::agentUpdateInsert)},
       {"inserts.remove", member(&MainComponent::agentRemoveInsert)},
+      {"diagnostics.audio", member(&MainComponent::agentGetAudioDiagnostics)},
+      {"diagnostics.notes", member(&MainComponent::agentGetNoteAnnotations)},
   };
   const auto handler = handlers.find(method);
   if (handler == handlers.end())
@@ -3486,6 +3488,46 @@ AgentControlServer::Response MainComponent::agentRemoveInsert(const juce::var &p
                                    {"slotId", slotId},
                                    {"master", mixer_.masterAudio().toJson()},
                                    {"status", agentStatus()}}));
+}
+
+// ── Read-only diagnostics ────────────────────────────────────────────────
+
+AgentControlServer::Response MainComponent::agentGetAudioDiagnostics(const juce::var &) {
+  return Response::success(buildAudioDiagnosticsSnapshot());
+}
+
+AgentControlServer::Response MainComponent::agentGetNoteAnnotations(const juce::var &params) {
+  const auto layerId = text(params, "layerId");
+  if (layerId.isEmpty())
+    return Response::failure("layerId is required");
+  auto *strip = mixer_.getStrip(layerId);
+  if (!strip)
+    return Response::failure("Layer not found: " + layerId);
+
+  std::optional<int> limit;
+  if (params.hasProperty("limit") && !params["limit"].isVoid() && !params["limit"].isUndefined()) {
+    const auto &v = params["limit"];
+    if (!v.isInt() && !v.isInt64())
+      return Response::failure("limit must be an integer between 1 and 64");
+    const int n = static_cast<int>(v);
+    if (n < 1 || n > 64)
+      return Response::failure("limit must be between 1 and 64");
+    limit = n;
+  }
+
+  const auto parsed = juce::JSON::parse(strip->getAnnotationRecordsAsJson());
+  juce::Array<juce::var> records;
+  int totalCount = 0;
+  if (const auto *all = parsed.getArray()) {
+    totalCount = all->size();
+    const int start = (limit.has_value() && totalCount > *limit) ? (totalCount - *limit) : 0;
+    for (int i = start; i < totalCount; ++i)
+      records.add((*all)[i]);
+  }
+  return Response::success(object({{"layerId", layerId},
+                                   {"totalCount", totalCount},
+                                   {"truncated", records.size() < totalCount},
+                                   {"records", juce::var(records)}}));
 }
 
 } // namespace fiddle

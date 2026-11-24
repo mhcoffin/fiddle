@@ -245,6 +245,7 @@ private:
   MidiEvent::AudioDiagnosticsEvent returnDiagnostics_;
   double returnDiagnosticsReceivedMs_ = 0;
   double lastDiagnosticsPushMs_ = 0;
+  juce::var buildAudioDiagnosticsSnapshot();
   void pushAudioDiagnostics();
   void pushMixerMeters();
   void changePlaybackDelay(int milliseconds);
@@ -416,6 +417,8 @@ private:
   AgentResponse agentAddInsert(const juce::var &params);
   AgentResponse agentUpdateInsert(const juce::var &params);
   AgentResponse agentRemoveInsert(const juce::var &params);
+  AgentResponse agentGetAudioDiagnostics(const juce::var &params);
+  AgentResponse agentGetNoteAnnotations(const juce::var &params);
   juce::String resolveAgentChairKey(const juce::String &id);
   GroupBus *findExistingAgentChairBus(const juce::String &id);
   /// Why a setup edit can't run now, or empty.

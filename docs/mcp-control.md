@@ -44,6 +44,8 @@ Read-only:
 | `fiddle_list_lua_scripts` | Lua MIDI FX scripts ("Fiddles") in Fiddle's catalog, with metadata and declared parameters. |
 | `fiddle_get_project_settings` | Project playback settings: `playbackDelayMs`, `doricoDurationPercents`, `doricoSwitchLeadTicks`, `doricoDynamics` (curve, articulation deltas, pitched and unpitched beat stress) and `lockedChairIds`, plus the read-only `effectivePlaybackDelayMs` and `renderWorkers`. |
 | `fiddle_get_bridge_maps` | Whether Dorico plays the chairs: installed bridge-map sections and available built-in updates, chair counts by bridge state, and the chairs that need attention, with what to do. |
+| `fiddle_get_audio_diagnostics` | Live audio performance and return-path diagnostics: CPU and plug-in load, per-plug-in timings, overruns, xruns, underruns, render-ahead state, safety mutes, dropped MIDI events, and effective/requested delay. |
+| `fiddle_get_note_annotations` | Recent per-note expression-map, articulation, dynamics, and keyswitch diagnostic records buffered on a layer (up to 64 notes, with optional `limit`). |
 | `fiddle_list_score_test_runs` | Recent score test runs with pass/fail and note counts. |
 | `fiddle_get_score_test_run` | A score test run explained by its ID: failed, missing and extra notes, part bindings, bridge state, and optionally one note's checks and the MIDI around it. |
 

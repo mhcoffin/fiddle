@@ -241,7 +241,8 @@ test('MCP adapter advertises tools and calls the Fiddle bridge', async () => {
     }
 
     // Config tools: annotations, wire mapping and schema validation.
-    for (const name of ['fiddle_list_lua_scripts', 'fiddle_get_project_settings']) {
+    for (const name of ['fiddle_list_lua_scripts', 'fiddle_get_project_settings',
+      'fiddle_get_audio_diagnostics', 'fiddle_get_note_annotations']) {
       assert.equal(tool(name)?.annotations?.readOnlyHint, true, name);
       assert.equal(tool(name)?.annotations?.idempotentHint, true, name);
     }
@@ -273,7 +274,7 @@ test('MCP adapter advertises tools and calls the Fiddle bridge', async () => {
       'fiddle_create_group_bus', 'fiddle_update_group_bus', 'fiddle_delete_group_bus',
       'fiddle_set_chair_output', 'fiddle_add_chair_send', 'fiddle_update_chair_send',
       'fiddle_remove_chair_send', 'fiddle_add_insert', 'fiddle_update_insert',
-      'fiddle_remove_insert'])
+      'fiddle_remove_insert', 'fiddle_get_audio_diagnostics', 'fiddle_get_note_annotations'])
       assert.equal(tool(name)?.annotations?.openWorldHint, false, name);
 
     await call('fiddle_list_lua_scripts', {}, 'lua.list', {});
@@ -390,6 +391,12 @@ test('MCP adapter advertises tools and calls the Fiddle bridge', async () => {
     await call('fiddle_remove_insert', { target_type: 'master', slot_id: 'i1' },
       'inserts.remove', { targetType: 'master', slotId: 'i1' });
 
+    await call('fiddle_get_audio_diagnostics', {}, 'diagnostics.audio', {});
+    await call('fiddle_get_note_annotations', { layer_id: 'l' },
+      'diagnostics.notes', { layerId: 'l' });
+    await call('fiddle_get_note_annotations', { layer_id: 'l', limit: 16 },
+      'diagnostics.notes', { layerId: 'l', limit: 16 });
+
     // Invalid arguments are refused before reaching Fiddle.
     const invalid = [
       ['fiddle_add_lua_script', { layer_id: '', script: 's' }],
@@ -451,7 +458,12 @@ test('MCP adapter advertises tools and calls the Fiddle bridge', async () => {
       ['fiddle_update_insert', { target_type: 'layer', target_id: 'l', slot_id: 'i', index: -1 }],
       ['fiddle_remove_insert', { target_type: 'layer', slot_id: 'i' }],
       ['fiddle_remove_insert', { target_type: 'master', target_id: 'm', slot_id: 'i' }],
-      ['fiddle_remove_insert', { target_type: 'bus', target_id: 'b', slot_id: '' }]
+      ['fiddle_remove_insert', { target_type: 'bus', target_id: 'b', slot_id: '' }],
+      ['fiddle_get_note_annotations', {}],
+      ['fiddle_get_note_annotations', { layer_id: '' }],
+      ['fiddle_get_note_annotations', { layer_id: 'l', limit: 0 }],
+      ['fiddle_get_note_annotations', { layer_id: 'l', limit: 65 }],
+      ['fiddle_get_note_annotations', { layer_id: 'l', limit: 2.5 }]
     ];
     for (const [name, args] of invalid) {
       const before = requests.length;

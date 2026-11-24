@@ -3514,9 +3514,8 @@ void MainComponent::changePlaybackDelay(int milliseconds) {
                  juce::String(settings.playbackDelayMs) + " ms");
 }
 
-void MainComponent::pushAudioDiagnostics() {
+juce::var MainComponent::buildAudioDiagnosticsSnapshot() {
   audioDiagnostics_.takeLatest(latestAudioDiagnostics_);
-  if (!webViewBridge_.isLoaded() || diagnosticsUpdatePending_) return;
   const auto &s = latestAudioDiagnostics_;
   const auto now = juce::Time::getMillisecondCounterHiRes();
   auto *data = new juce::DynamicObject();
@@ -3570,11 +3569,18 @@ void MainComponent::pushAudioDiagnostics() {
   data->setProperty("minimumQueuedFrames", static_cast<juce::int64>(returnDiagnostics_.minimum_queued_frames()));
   data->setProperty("safetyMuteVersion", int(returnDiagnostics_.safety_mute_version()));
   data->setProperty("droppedMidiEvents", static_cast<juce::int64>(returnDiagnostics_.dropped_midi_events()));
+  return juce::var(data);
+}
+
+void MainComponent::pushAudioDiagnostics() {
+  audioDiagnostics_.takeLatest(latestAudioDiagnostics_);
+  if (!webViewBridge_.isLoaded() || diagnosticsUpdatePending_) return;
+  const auto data = buildAudioDiagnosticsSnapshot();
   // Only the CPU badge and performance window need this snapshot. Hidden
   // windows retain the latest state without scheduling JavaScript work.
   if (const auto performance = toolWindows_.find("audio-performance"); performance != toolWindows_.end())
-    performance->second->sendMessage("setAudioDiagnostics", juce::var(data));
-  const auto json = juce::JSON::toString(juce::var(data), true);
+    performance->second->sendMessage("setAudioDiagnostics", data);
+  const auto json = juce::JSON::toString(data, true);
   diagnosticsUpdatePending_ = true;
   juce::Component::SafePointer<MainComponent> safeThis(this);
   webViewBridge_.getMainWebComponent().evaluateJavascript(
