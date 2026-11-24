@@ -1521,6 +1521,7 @@ bool MainComponent::saveConfig(const std::optional<std::string> &newBranchName) 
     broadcastMessage("setCurrentBranch", juce::String(currentBranchId_));
     pushDagHistory();
     pushCurrentVersion();
+    broadcastTemplateDirty();
   });
   scheduleStateRebuild(); // Unchanged historical saves keep their exact identity.
   // A new version gets a record of what it depends on. An unchanged save
@@ -3644,7 +3645,8 @@ void MainComponent::broadcastMessage(const juce::String &type,
   }
   static const juce::StringArray chairTopics{
       "setChairState", "setDoricoInstruments", "setTemplateDirty", "setUndoState",
-      "chairOperationResult", "chairTemplateResult", "setBridgeMapState"};
+      "chairOperationResult", "chairTemplateResult", "setBridgeMapState",
+      "projectBranchSwitchResult"};
   for (auto &[id, window] : toolWindows_)
     if ((id == "chairs" && chairTopics.contains(type)) ||
         (id == "score-tests" && type == "scoreTestState"))
@@ -4196,6 +4198,7 @@ void MainComponent::setupJsHandlers() {
     if (!restoreReport_.isVoid())
       broadcastMessage("setRestoreReport", restoreReport_);
     pushMetronomeStatus();
+    broadcastTemplateDirty();
 
     // Push current BPM
     double bpm = currentBpm_.load(std::memory_order_relaxed);
@@ -5803,6 +5806,42 @@ void MainComponent::setupJsHandlers() {
     }
     return;
   });
+  jsRouter_.registerHandler("switchProjectToBranch", [this](const juce::var &payload) {
+    juce::Array<juce::var> args;
+    if (payload.isArray())
+      args = *payload.getArray();
+    const std::string branchId = args.size() > 0 ? args[0].toString().toStdString() : std::string();
+    safeCallAsync([this, branchId]() {
+      const auto sendResult = [this, &branchId](bool ok, const juce::String &name,
+                                                const juce::String &error) {
+        auto *res = new juce::DynamicObject();
+        res->setProperty("ok", ok);
+        res->setProperty("branchId", juce::String(branchId));
+        if (name.isNotEmpty())
+          res->setProperty("branchName", name);
+        if (error.isNotEmpty())
+          res->setProperty("error", error);
+        broadcastMessage("projectBranchSwitchResult", juce::var(res));
+      };
+
+      if (!versionStore_ || branchId.empty()) {
+        sendResult(false, {}, "No target branch selected.");
+        return;
+      }
+      if (stateManager_.isDirty() && !saveConfig()) {
+        sendResult(false, {}, "Could not save your current edits before switching setups.");
+        return;
+      }
+      const auto targetName = branchNameOf(branchId);
+      if (!checkoutBranchById(branchId)) {
+        sendResult(false, targetName, "Could not switch to that branch.");
+        return;
+      }
+      bindUnresolvedProject();
+      sendResult(true, targetName.isNotEmpty() ? targetName : juce::String(branchId), {});
+    });
+    return;
+  });
   jsRouter_.registerHandler("checkoutVersion", [this](
                                                    const juce::var &payload) {
     juce::Array<juce::var> args;
@@ -6500,6 +6539,17 @@ PlaybackTemplateRecord::Status MainComponent::templateStatus() {
       }
     }
     status.downgradedMaps = PlaybackTemplateRecord::findDowngradedMaps(installedRevs, plannedRevs, labels);
+  }
+  if (status.known && (status.projectCopy || !status.downgradedMaps.empty()) && versionStore_) {
+    std::vector<PlaybackTemplateRecord::BranchHead> branchHeads;
+    for (const auto &[id, name, headVersionId] : versionStore_->getStorage().listBranches())
+      branchHeads.push_back({juce::String(id), juce::String(name), juce::String(headVersionId)});
+    status.matchingBranches = PlaybackTemplateRecord::findMatchingBranches(
+        record, branchHeads,
+        [this](const juce::String &headVersionId) {
+          return templateLinesForVersion(headVersionId.toStdString());
+        },
+        juce::String(currentBranchId_), isDetached_);
   }
   return status;
 }

@@ -29,11 +29,24 @@
     let templateStatus = $state(parseTemplateStatus(true));
     let installing = $state(false);
     let message = $state("");
+    let selectedBranchId = $state("");
+    let switchingBranch = $state(false);
+    let switchError = $state("");
+    let finishGuide = $state(null);
     let undoState = $state({ canUndo: false, canRedo: false, undoDescription: "", redoDescription: "" });
     let bridgeState = $state({ documents: [], assignments: [], sections: [], error: "" });
     let summary = $derived(templateSummary(templateStatus, bridgeState, chairs.length));
     let groups = $derived(groupChairs(chairs));
     let results = $derived(searchDoricoInstruments(instruments, query));
+
+    $effect(() => {
+        const branches = summary.matchingBranches || [];
+        if (branches.length === 0) {
+            selectedBranchId = "";
+        } else if (!branches.some((b) => b.id === selectedBranchId)) {
+            selectedBranchId = branches[0].id;
+        }
+    });
 
     const clearMessageLater = () => setTimeout(() => { message = ""; }, 5000);
 
@@ -56,6 +69,16 @@
         installing = false;
         message = typeof data === "string" ? data : "Playback template operation finished";
         clearMessageLater();
+    }));
+    unsubscribers.push(onFromCpp("projectBranchSwitchResult", (result) => {
+        if (!switchingBranch) return;
+        switchingBranch = false;
+        if (result?.ok) {
+            switchError = "";
+            finishGuide = { branchName: result.branchName || "the newer setup" };
+        } else {
+            switchError = result?.error || "Could not switch to that setup.";
+        }
     }));
 
     onMount(() => {
@@ -170,6 +193,19 @@
         dispatchCpp("useBuiltInBridgeMaps");
     };
 
+    const switchToBranch = (branchId) => {
+        const target = branchId || selectedBranchId;
+        if (!target || switchingBranch) return;
+        switchingBranch = true;
+        switchError = "";
+        dispatchCpp("switchProjectToBranch", target);
+    };
+
+    const branchMeta = (branch) => {
+        const chairsLabel = `${branch.chairCount} ${branch.chairCount === 1 ? "chair" : "chairs"}`;
+        return branch.sameBranch ? `latest · ${chairsLabel}` : chairsLabel;
+    };
+
 </script>
 
 {#snippet chairRow(chair, inKit)}
@@ -279,6 +315,63 @@
                 </div>
                 {#if bridgeState.error}
                     <div class="dorico-error" role="alert">{bridgeState.error}</div>
+                {/if}
+                {#if finishGuide}
+                    <div class="dorico-guide finish" role="status">
+                        <div class="guide-head">
+                            <strong>Finish moving to {finishGuide.branchName} in Dorico</strong>
+                            <button onclick={() => { finishGuide = null; }}>Done</button>
+                        </div>
+                        <p class="guide-copy">
+                            Fiddle is now on <strong>{finishGuide.branchName}</strong> (any unsaved edits were saved first).
+                            Because Dorico already has this template installed, no restart is needed:
+                        </p>
+                        <ol class="guide-steps">
+                            <li>In Dorico, open <strong>Play → Playback Template…</strong>, select <strong>Fiddle</strong>, and click <strong>Apply and Close</strong>.</li>
+                            <li>If you use Dorico’s click for beat stress or Lua FX, check <strong>Set Click Routing</strong> on the Tempo track (<strong>Fiddle, Port 1, Channel 1</strong>).</li>
+                            <li>Play a bar to confirm sound, then <strong>Save</strong> in Dorico so the project remembers <strong>{finishGuide.branchName}</strong>.</li>
+                        </ol>
+                    </div>
+                {:else if summary.olderSetup && summary.matchingBranches.length > 0}
+                    <div class="dorico-guide">
+                        <div class="guide-copy-col">
+                            <strong>Move this project to your newer template</strong>
+                            <p class="guide-copy">
+                                Switch Fiddle to a setup matching Dorico’s installed template (any unsaved edits are saved first),
+                                then reapply the Fiddle template in Dorico.
+                            </p>
+                            {#if switchError}
+                                <p class="guide-error" role="alert">{switchError}</p>
+                            {/if}
+                        </div>
+                        <div class="guide-controls">
+                            {#if summary.matchingBranches.length === 1}
+                                {@const target = summary.matchingBranches[0]}
+                                <button
+                                    class="primary"
+                                    disabled={switchingBranch}
+                                    title={`${target.name} (${branchMeta(target)})`}
+                                    onclick={() => switchToBranch(target.id)}
+                                >{switchingBranch ? "Switching…" : `Switch to ${target.name}`}</button>
+                            {:else}
+                                <select
+                                    class="branch-select"
+                                    aria-label="Choose a setup matching Dorico’s installed template"
+                                    bind:value={selectedBranchId}
+                                    disabled={switchingBranch}
+                                >
+                                    {#each summary.matchingBranches as branch (branch.id)}
+                                        <option value={branch.id}>{branch.name} ({branchMeta(branch)})</option>
+                                    {/each}
+                                </select>
+                                <button
+                                    class="primary"
+                                    disabled={switchingBranch || !selectedBranchId}
+                                    onclick={() => switchToBranch(selectedBranchId)}
+                                >{switchingBranch ? "Switching…" : "Switch Setup"}</button>
+                            {/if}
+                        </div>
+                    </div>
                 {/if}
                 <BridgeMaps {bridgeState} />
             </section>
@@ -501,6 +594,28 @@
         margin:0 16px 12px; padding:8px 11px; border:1px solid rgba(248,113,113,.4); border-radius:6px;
         background:rgba(248,113,113,.1); color:#fca5a5; font-size:.8rem;
     }
+    .dorico-guide {
+        display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap;
+        padding:12px 16px; border-top:1px solid #1e2d40; background:rgba(15,23,42,.55);
+    }
+    .dorico-guide.finish {
+        display:flex; flex-direction:column; align-items:stretch; gap:8px;
+        border-top:1px solid rgba(74,222,128,.28); background:rgba(34,197,94,.07);
+    }
+    .guide-head { display:flex; align-items:center; justify-content:space-between; gap:12px; }
+    .guide-head strong { font-size:.88rem; color:#dcfce7; }
+    .guide-copy-col { flex:1; min-width:240px; }
+    .guide-copy-col strong { font-size:.86rem; color:#e2e8f0; }
+    .guide-copy { margin-top:3px; color:#cbd5e1; font-size:.8rem; line-height:1.45; }
+    .guide-copy strong, .guide-steps strong { color:#f8fafc; font-weight:600; }
+    .guide-steps { margin:2px 0 0; padding-left:20px; display:flex; flex-direction:column; gap:5px; color:#cbd5e1; font-size:.8rem; line-height:1.45; }
+    .guide-controls { display:flex; align-items:center; gap:9px; flex-wrap:wrap; flex-shrink:0; }
+    .branch-select {
+        min-height:36px; padding:6px 10px; border:1px solid #3b4b61; border-radius:6px;
+        background:#0b1422; color:#e2e8f0; font:inherit; font-size:.82rem;
+    }
+    .branch-select:focus { outline:2px solid rgba(56,189,248,.45); border-color:#38bdf8; }
+    .guide-error { margin-top:6px; color:#fca5a5; font-size:.78rem; }
     .chairs-header { justify-content:space-between; gap:12px; margin-bottom:12px; }
     .chairs-title { gap:9px; }
     .count-pill {

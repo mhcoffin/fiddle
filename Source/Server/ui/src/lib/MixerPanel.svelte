@@ -7,6 +7,7 @@
     import BranchSelector from "./BranchSelector.svelte";
     import AudioDiagnostics from "./AudioDiagnostics.svelte";
     import MetronomeWarning from "./MetronomeWarning.svelte";
+    import TemplateStatusPill from "./TemplateStatusPill.svelte";
     import ToolbarMenu from "./ToolbarMenu.svelte";
     import { parseMixerMeters } from "./mixerMeters.js";
     import MasterAudioPanel from "./MasterAudioPanel.svelte";
@@ -1696,6 +1697,7 @@ groupMasters = Object.fromEntries((state.lockedChairIds || []).map(id => [id, { 
         </div>
         <div class="toolbar-right">
             <MetronomeWarning />
+            <TemplateStatusPill chairCount={chairs.length} />
             <AudioDiagnostics />
             <ToolbarMenu label="View">
                 {#snippet children(close)}

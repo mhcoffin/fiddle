@@ -1178,18 +1178,37 @@ try {
     assert.match(await chairRow("Flute 4").locator(".midi").innerText(), /New chair · reinstall template/);
     assert.match(await chairRow("Flute 1").locator(".midi").innerText(), /Changed · reinstall template/);
     assert.doesNotMatch(await chairRow("Flute 1").locator(".midi").innerText(), /woodwinds map/);
-    // Installing is blocked when it would downgrade Dorico's installed bridge maps.
+    // Older bridge maps show a calm Older setup card, disable Install, hide top-level Update Bridge Maps,
+    // and offer a guided switcher when a Fiddle branch matches Dorico's installed template.
     await templateStatus({
         known: true, dirty: true, newChairIds: ["chair-3"], changedChairIds: [], removedCount: 0,
         downgradedMaps: [{ key: "woodwinds", label: "Orchestral woodwinds", currentRevision: 2, installedRevision: 3 }],
+        matchingBranches: [{ id: "branch-current", name: "Main Orchestra", chairCount: 4, sameBranch: true }],
     });
+    assert.equal(await manager.locator(".dorico-card.info").count(), 1);
     assert.ok(await installTemplate.isDisabled(), "Install is disabled when it would downgrade bridge maps");
-    assert.match(await manager.locator(".dorico-card").innerText(), /Downgrade prevented/);
+    assert.equal(await manager.locator(".dorico-actions").getByRole("button", { name: "Update Bridge Maps", exact: true }).count(), 0);
+    assert.match(await manager.locator(".dorico-card").innerText(), /Older setup/);
+    assert.match(await manager.locator(".dorico-card").innerText(), /Move this project to your newer template/);
+    assert.doesNotMatch(await chairRow("Flute 4").locator(".midi").innerText(), /reinstall template/, "older setup suppresses per-chair reinstall notes");
+    assert.match(await chairRow("Flute 1").locator(".midi").innerText(), /woodwinds map/);
+    if (process.env.FIDDLE_LAYOUT_SCREENSHOT_DIR)
+        await chairPage.screenshot({ path: path.join(process.env.FIDDLE_LAYOUT_SCREENSHOT_DIR, "chairs-older-setup.png") });
+    await manager.getByRole("button", { name: "Switch to Main Orchestra", exact: true }).click();
+    assert.deepEqual(await chairPage.evaluate(() => window.fixtureMessages.at(-1)),
+        { type: "switchProjectToBranch", payload: ["branch-current"] });
+    await chairPage.evaluate(() => {
+        window.__dispatchFromCpp({ type: "setTemplateDirty", data: { known: true, dirty: false } });
+        window.__dispatchFromCpp({ type: "projectBranchSwitchResult", data: { ok: true, branchId: "branch-current", branchName: "Main Orchestra" } });
+    });
+    assert.match(await manager.locator(".dorico-guide.finish").innerText(), /Finish moving to Main Orchestra in Dorico/);
+    await manager.locator(".dorico-guide.finish").getByRole("button", { name: "Done", exact: true }).click();
+    assert.equal(await manager.locator(".dorico-guide.finish").count(), 0);
     // An older project restored exactly, with its own copy of a template Fiddle
     // installed earlier: info card, no reinstall notes, Install disabled to prevent downgrade.
     await templateStatus({ known: true, dirty: false, newChairIds: [], changedChairIds: [], removedCount: 0, projectCopy: true });
     assert.equal(await manager.locator(".dorico-card.info").count(), 1);
-    assert.match(await manager.locator(".dorico-card strong").innerText(), /saved playback template/);
+    assert.match(await manager.locator(".dorico-card .dorico-title-row strong").innerText(), /saved setup/);
     assert.ok(await installTemplate.isDisabled(), "Install is disabled for older project copies");
     assert.match(await chairRow("Flute 1").locator(".midi").innerText(), /woodwinds map/);
     // Without a record of the install, Fiddle says so rather than guessing per chair.
@@ -1329,6 +1348,76 @@ try {
     await noMetronomePill.waitFor({ state: "visible" });
     await page.evaluate(() => window.__dispatchFromCpp({ type: "setMetronomeStatus", data: { status: "receiving", dismissed: false } }));
     assert.equal(await noMetronomePill.count(), 0, "receiving beats clears pill");
+
+    // Quiet playback-template pill next to CPU% in the main toolbar:
+    // hidden when matching installed template, amber light when older/out-of-date,
+    // popover shows both paths, and switching branches transitions to Finish in Dorico.
+    const templatePill = page.locator(".template-notice .pill");
+    assert.equal(await templatePill.count(), 0, "hidden before setTemplateDirty arrives");
+    await page.evaluate(() => window.__dispatchFromCpp({ type: "setTemplateDirty", data: { known: true, dirty: false } }));
+    assert.equal(await templatePill.count(), 0, "hidden when matching Dorico's installed template");
+    await page.evaluate(() => window.__dispatchFromCpp({
+        type: "setTemplateDirty",
+        data: {
+            known: true,
+            dirty: false,
+            projectCopy: true,
+            downgradedMaps: [{ key: "strings", label: "Orchestral strings", currentRevision: 5, installedRevision: 6 }],
+            matchingBranches: [
+                { id: "branch-main", name: "Main Orchestra", chairCount: 10, sameBranch: true },
+                { id: "branch-chamber", name: "Chamber Strings", chairCount: 6, sameBranch: false },
+            ],
+        },
+    }));
+    await templatePill.waitFor({ state: "visible" });
+    assert.match(await templatePill.innerText(), /Older template/);
+    // Toolbar stays on one compact row with the pill visible next to CPU%.
+    const toolbarWithPill = await page.locator(".mixer-toolbar").evaluate(element => {
+        const box = element.getBoundingClientRect();
+        const pillBox = element.querySelector(".template-notice .pill").getBoundingClientRect();
+        const cpuBox = element.querySelector("button.cpu").getBoundingClientRect();
+        return { height: box.height, pillRight: pillBox.right, cpuLeft: cpuBox.left };
+    });
+    assert.ok(toolbarWithPill.height <= 50, "toolbar stays compact with template pill");
+    assert.ok(toolbarWithPill.pillRight <= toolbarWithPill.cpuLeft + 1, "template pill sits directly beside CPU%");
+    await templatePill.click();
+    const templatePopover = page.getByRole("dialog", { name: "Using an older playback template", exact: true });
+    await templatePopover.waitFor({ state: "visible" });
+    assert.match(await templatePopover.innerText(), /Just tweaking or exporting stems\?/);
+    assert.match(await templatePopover.innerText(), /No action needed/);
+    assert.match(await templatePopover.innerText(), /Want to move this project to your newer template\?/);
+    if (process.env.FIDDLE_LAYOUT_SCREENSHOT_DIR)
+        await page.screenshot({ path: path.join(process.env.FIDDLE_LAYOUT_SCREENSHOT_DIR, "template-pill-older.png") });
+    await templatePopover.getByLabel("Choose a setup matching Dorico’s installed template", { exact: true }).selectOption("branch-chamber");
+    await templatePopover.getByRole("button", { name: "Switch Setup", exact: true }).click();
+    assert.deepEqual(await page.evaluate(() => window.fixtureMessages.at(-1)),
+        { type: "switchProjectToBranch", payload: ["branch-chamber"] });
+    // Even after setTemplateDirty becomes up-to-date, the Finish in Dorico checklist stays visible until Done.
+    await page.evaluate(() => {
+        window.__dispatchFromCpp({ type: "setTemplateDirty", data: { known: true, dirty: false } });
+        window.__dispatchFromCpp({ type: "projectBranchSwitchResult", data: { ok: true, branchId: "branch-chamber", branchName: "Chamber Strings" } });
+    });
+    const finishPopover = page.getByRole("dialog", { name: "Finish switching in Dorico", exact: true });
+    await finishPopover.waitFor({ state: "visible" });
+    assert.match(await finishPopover.innerText(), /Fiddle is now on Chamber Strings/);
+    assert.match(await finishPopover.innerText(), /Apply and Close/);
+    if (process.env.FIDDLE_LAYOUT_SCREENSHOT_DIR)
+        await page.screenshot({ path: path.join(process.env.FIDDLE_LAYOUT_SCREENSHOT_DIR, "template-pill-finish.png") });
+    await finishPopover.getByRole("button", { name: "Done", exact: true }).click();
+    assert.equal(await templatePill.count(), 0, "Done dismisses Finish in Dorico pill once template matches");
+    // Out-of-date setup shows Template out of date pill and opens Chair Manager.
+    await page.evaluate(() => window.__dispatchFromCpp({
+        type: "setTemplateDirty",
+        data: { known: true, dirty: true, newChairIds: ["chair-1"], changedChairIds: [], removedCount: 0 },
+    }));
+    await templatePill.waitFor({ state: "visible" });
+    assert.match(await templatePill.innerText(), /Template out of date/);
+    await templatePill.click();
+    await page.getByRole("dialog", { name: /Playback template out of date/ }).getByRole("button", { name: "Chair Manager…", exact: true }).click();
+    assert.deepEqual(await page.evaluate(() => window.fixtureMessages.at(-1)), { type: "showView", payload: ["chairs"] });
+    await page.evaluate(() => window.__dispatchFromCpp({ type: "setTemplateDirty", data: { known: true, dirty: false } }));
+    assert.equal(await templatePill.count(), 0, "returning to up-to-date hides pill");
+
     await page.getByRole("button", { name: "Audio performance", exact: true }).click();
     assert.ok(await page.evaluate(() => window.fixtureMessages.some(m => m.type === "showView" && m.payload[0] === "audio-performance")));
     assert.equal(await page.getByRole("dialog", { name: "Audio performance", exact: true }).count(), 0);

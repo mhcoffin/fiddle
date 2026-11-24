@@ -12,7 +12,7 @@ other chair keeps the universal Fiddle map. Users do not assign ports, channels
 or maps. A branch keeps the revisions it pinned even when the app ships newer
 built-ins; editing a map is future editor work.
 **Chairs** shows a unified **Dorico playback template** card at the top of the panel (with a collapsible **Bridge maps** drawer tucked into its footer) and each chair's bridge map and live status in its row. When
-a section's pinned map is older than the app's built-in one, the card offers
+a current setup's pinned map is older than the app's built-in one (after an app upgrade), the card offers
 **Update Bridge Maps** (and the expanded drawer offers per-section **Update to rN** and **Export…**):
 one undoable change that repins the section and moves every channel that used
 the old map. Then reinstall the playback template with Dorico closed and
@@ -38,19 +38,23 @@ attestation). Its tooltip explains the check, gives the received and expected
 beacon and the fix, counts notes not played by reason, and lists the other
 diagnostics.
 
-Chair Manager also tracks whether Dorico's global playback template matches the
-current chairs and prevents accidental downgrades. Installing records what was
+Chair Manager and a quiet amber-light pill next to `CPU%` in the main mixer
+toolbar also track whether Dorico's global playback template matches the
+current chairs and prevent accidental downgrades. Installing records what was
 installed, one line per chair (identity, MIDI destination and pinned map) plus
 installed section revisions, in `installed-playback-template.json` in Fiddle's
 app data folder. Dorico's template is global, so the record is too: checking
 out another version compares against it. **Install Playback Template** stays
 disabled when the template is already up to date, when an older project uses
 its own saved copy of a previously installed template, or when installing would
-downgrade Dorico's installed bridge-map revisions (prompting **Update Bridge
-Maps** first). New or changed chairs note "reinstall template" in place of
-their bridge-map status, and chairs on the universal map show no status. Until
-the first install after this change, Fiddle has no record and says so in the
-card. See `PlaybackTemplateRecord.h`.
+downgrade Dorico's installed bridge-map revisions. For older projects, both the
+toolbar popover and Chair Manager explain that doing nothing is fine for quick
+tweaks or stem exports, and offer a guided switch to any Fiddle branch whose
+head matches Dorico's installed template (auto-saving edits first and showing
+the Dorico reapply checklist). New or changed chairs on a current setup note
+"reinstall template" in place of their bridge-map status, and chairs on the
+universal map show no status. Until the first install after this change, Fiddle
+has no record and says so in the card. See `PlaybackTemplateRecord.h`.
 
 Keeping Dorico in step takes three things: install the template when Fiddle's
 chairs change (the status card), restart Dorico so it loads new or changed maps from
@@ -94,7 +98,7 @@ so every layer listening to that input receives the same decoded intent.
 2. Start playback so Dorico sends the map's Init and current commands. For a
    schema-2 map, Init includes the **revision beacon** (KS126/KS127). If it
    matches the assigned revision, the input is verified for that playback; the
-   chair's status in Chair Manager shows **✓ Dorico has this version**. If it
+   chair's status in Chair Manager shows **✓ Verified**. If it
    matches another revision Fiddle installed before, Fiddle decodes the input
    with that revision. Otherwise Dorico is playing a different map: notes on
    that input are withheld and the row shows the received and expected beacon. This is evidence from the live MIDI stream,
@@ -149,7 +153,7 @@ following is the first host smoke test, not a claim that it has already passed.
    Fiddle plugin and one voice per channel. Keep the current Fiddle test branch
    selected so the new score connects to that setup.
 5. Start playback once and check that each chair in Chair Manager reports
-   **✓ Dorico has this version** (its beacon matches). A successful installation does not perform this check.
+   **✓ Verified** (its beacon matches). A successful installation does not perform this check.
    If a beacon mismatches, Dorico is playing another map on that input: export
    it from Dorico, keep the file for inspection, and use **Verify assigned map**
    to compare it rather than bypassing the check.

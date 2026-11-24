@@ -621,14 +621,55 @@ void testPlaybackTemplateRecord() {
   CHECK(resolved.at("brass") == 4);
   CHECK(resolved.at("woodwinds") == 4); // inferred from legacy chair line
 
-  // Status::downgradedMaps serializes for Chair Manager's downgrade guard.
+  // matchesInstalled requires a known record and exact chair+map equality.
+  CHECK(!PlaybackTemplateRecord{}.matchesInstalled(older));
+  CHECK(revRecord.matchesInstalled(revRecord.chairs));
+  CHECK(!revRecord.matchesInstalled(older));
+
+  // findMatchingBranches excludes the current branch when attached, includes it first
+  // (sameBranch=true) when detached, and sorts remaining matches alphabetically.
+  const std::vector<PlaybackTemplateRecord::BranchHead> branchHeads{
+      {"b-zebra", "Zebra", "v-match"},
+      {"b-alpha", "alpha", "v-match"},
+      {"b-old", "Old", "v-old"},
+      {"b-main", "Main", "v-match"},
+      {"b-empty", "Empty", "v-none"},
+  };
+  const auto linesForHead = [&](const juce::String &ver) -> std::optional<PlaybackTemplateRecord::Lines> {
+    if (ver == "v-match") return revRecord.chairs;
+    if (ver == "v-old") return older;
+    return std::nullopt;
+  };
+  const auto attachedMatches = PlaybackTemplateRecord::findMatchingBranches(
+      revRecord, branchHeads, linesForHead, "b-main", false);
+  CHECK(attachedMatches.size() == 2);
+  CHECK(attachedMatches[0].id == "b-alpha" && !attachedMatches[0].sameBranch &&
+        attachedMatches[0].chairCount == int(revRecord.chairs.size()));
+  CHECK(attachedMatches[1].id == "b-zebra" && !attachedMatches[1].sameBranch);
+  const auto detachedMatches = PlaybackTemplateRecord::findMatchingBranches(
+      revRecord, branchHeads, linesForHead, "b-main", true);
+  CHECK(detachedMatches.size() == 3);
+  CHECK(detachedMatches[0].id == "b-main" && detachedMatches[0].sameBranch);
+  CHECK(detachedMatches[1].id == "b-alpha" && !detachedMatches[1].sameBranch);
+  CHECK(detachedMatches[2].id == "b-zebra" && !detachedMatches[2].sameBranch);
+  CHECK(PlaybackTemplateRecord::findMatchingBranches(
+            PlaybackTemplateRecord{}, branchHeads, linesForHead, "b-main", true)
+            .empty());
+
+  // Status::downgradedMaps and matchingBranches serialize for Chair Manager and the main toolbar.
   PlaybackTemplateRecord::Status downgradeStatus;
   downgradeStatus.downgradedMaps.push_back({"woodwinds", "Orchestral woodwinds", 3, 4});
+  downgradeStatus.matchingBranches.push_back({"branch-main", "Orchestra 2026", 42, true});
   const auto dgJson = downgradeStatus.toJson();
   CHECK(dgJson["downgradedMaps"].size() == 1);
   CHECK(dgJson["downgradedMaps"][0]["key"].toString() == "woodwinds");
   CHECK(int(dgJson["downgradedMaps"][0]["currentRevision"]) == 3);
   CHECK(int(dgJson["downgradedMaps"][0]["installedRevision"]) == 4);
+  CHECK(dgJson["matchingBranches"].size() == 1);
+  CHECK(dgJson["matchingBranches"][0]["id"].toString() == "branch-main");
+  CHECK(dgJson["matchingBranches"][0]["name"].toString() == "Orchestra 2026");
+  CHECK(int(dgJson["matchingBranches"][0]["chairCount"]) == 42);
+  CHECK(bool(dgJson["matchingBranches"][0]["sameBranch"]));
 
   // findDowngradedMaps compares only planned (active) sections and flags strictly older ones.
   const PlaybackTemplateRecord::SectionRevisions installed{

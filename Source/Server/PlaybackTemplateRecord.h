@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <functional>
 #include <map>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -110,10 +111,51 @@ struct PlaybackTemplateRecord {
     return lines;
   }
 
+  /// True when candidate chair+map lines exactly match the globally installed template.
+  bool matchesInstalled(const Lines &candidate) const {
+    return known && chairs == candidate;
+  }
+
   struct SectionDowngrade {
     juce::String key, label;
     int currentRevision = 0, installedRevision = 0;
   };
+
+  struct MatchingBranch {
+    juce::String id, name;
+    int chairCount = 0;
+    bool sameBranch = false;
+  };
+
+  struct BranchHead {
+    juce::String id, name, headVersionId;
+  };
+
+  /// Return branches whose head matches Dorico's currently installed global
+  /// template. Skips currentBranchId when attached (already at that head), but
+  /// keeps it (sorted first with sameBranch=true) when detached on an older commit.
+  static std::vector<MatchingBranch> findMatchingBranches(
+      const PlaybackTemplateRecord &record,
+      const std::vector<BranchHead> &branches,
+      const std::function<std::optional<Lines>(const juce::String &headVersionId)> &linesForHead,
+      const juce::String &currentBranchId, bool isDetached) {
+    std::vector<MatchingBranch> result;
+    if (!record.known || !linesForHead) return result;
+    for (const auto &branch : branches) {
+      if (branch.id == currentBranchId && !isDetached) continue;
+      const auto lines = linesForHead(branch.headVersionId);
+      if (lines && record.matchesInstalled(*lines)) {
+        result.push_back({branch.id, branch.name, static_cast<int>(lines->size()),
+                          branch.id == currentBranchId});
+      }
+    }
+    std::sort(result.begin(), result.end(),
+              [](const MatchingBranch &a, const MatchingBranch &b) {
+                if (a.sameBranch != b.sameBranch) return a.sameBranch;
+                return a.name.compareIgnoreCase(b.name) < 0;
+              });
+    return result;
+  }
 
   /// Compare planned section revisions (only sections used by current chairs)
   /// against Dorico's installed section revisions. Any section where planned
@@ -146,12 +188,15 @@ struct PlaybackTemplateRecord {
     /// Sections where installing now would write an older bridge-map revision
     /// than Dorico's global template already has.
     std::vector<SectionDowngrade> downgradedMaps;
+    /// Branch heads whose chairs and bridge maps match Dorico's currently
+    /// installed global playback template (guided upgrade targets).
+    std::vector<MatchingBranch> matchingBranches;
 
     juce::var toJson() const {
       auto *o = new juce::DynamicObject();
       o->setProperty("known", known);
       o->setProperty("dirty", dirty);
-      juce::Array<juce::var> addedIds, changedIds, downgrades;
+      juce::Array<juce::var> addedIds, changedIds, downgrades, branches;
       for (const auto &id : added) addedIds.add(id);
       for (const auto &id : changed) changedIds.add(id);
       for (const auto &item : downgradedMaps) {
@@ -162,11 +207,20 @@ struct PlaybackTemplateRecord {
         d->setProperty("installedRevision", item.installedRevision);
         downgrades.add(juce::var(d));
       }
+      for (const auto &branch : matchingBranches) {
+        auto *b = new juce::DynamicObject();
+        b->setProperty("id", branch.id);
+        b->setProperty("name", branch.name);
+        b->setProperty("chairCount", branch.chairCount);
+        b->setProperty("sameBranch", branch.sameBranch);
+        branches.add(juce::var(b));
+      }
       o->setProperty("newChairIds", addedIds);
       o->setProperty("changedChairIds", changedIds);
       o->setProperty("removedCount", removed);
       o->setProperty("projectCopy", projectCopy);
       o->setProperty("downgradedMaps", downgrades);
+      o->setProperty("matchingBranches", branches);
       return juce::var(o);
     }
   };
