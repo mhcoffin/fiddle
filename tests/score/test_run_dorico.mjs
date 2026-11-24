@@ -294,6 +294,54 @@ test('DoricoRcClient performs handshake, persists token, merges delta status, an
   }
 });
 
+test('DoricoRcClient.openScore succeeds when Dorico omits unchanged activatedForPlayback in delta', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fiddle-rc-delta-'));
+  const tokenPath = path.join(tmpDir, 'token.json');
+  saveToken(tokenPath, 'Delta Client', 'tok-delta');
+
+  let scoreOpen = false;
+  FakeWebSocket.script = (ws) => {
+    ws.onClientSend = (msg) => {
+      if (msg.message === 'connect') {
+        queueMicrotask(() => ws.receive({ message: 'response', code: 'kConnected' }));
+      } else if (msg.message === 'getstatus') {
+        queueMicrotask(() => ws.receive({
+          message: 'status',
+          hasScore: scoreOpen,
+          ...(scoreOpen ? { activeOpenScoreID: 6 } : {}),
+          // Real Dorico reports activatedForPlayback: true even when hasScore is false.
+          activatedForPlayback: true,
+        }));
+      } else if (msg.message === 'command' && msg.command.startsWith('File.Open?')) {
+        scoreOpen = true;
+        queueMicrotask(() => {
+          ws.receive({ message: 'response', code: 'kOK' });
+          // Delta omits activatedForPlayback because Dorico's value stayed true.
+          ws.receive({ message: 'status', hasScore: true, activeOpenScoreID: 6 });
+        });
+      }
+    };
+    ws._emit('open', {});
+  };
+
+  try {
+    const client = new DoricoRcClient({
+      clientName: 'Delta Client',
+      tokenPath,
+      WebSocketImpl: FakeWebSocket,
+    });
+    await client.connect();
+    const opened = await client.openScore('/tmp/articulations.musicxml', { timeoutMs: 2_000 });
+    assert.equal(opened.hasScore, true);
+    assert.equal(opened.activeOpenScoreID, 6);
+    assert.equal(opened.activatedForPlayback, true);
+    await client.disconnect();
+  } finally {
+    FakeWebSocket.script = null;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('FiddleBridge.finishScoreTest raises error even if last_run still holds a previous run', async () => {
   const { FiddleBridge } = await import('./fiddle_bridge.mjs');
   let seq = 0;

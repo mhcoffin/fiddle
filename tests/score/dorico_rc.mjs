@@ -369,13 +369,15 @@ export class DoricoRcClient {
       );
     }
 
+    st = await this.getStatus();
     if (!st.activatedForPlayback) {
       await this.waitForState(
         (s) => s.activeOpenScoreID === st.activeOpenScoreID && Boolean(s.activatedForPlayback),
         { label: `playback activation for score ${st.activeOpenScoreID}`, timeoutMs }
       );
+      st = await this.getStatus();
     }
-    return await this.getStatus();
+    return st;
   }
 
   async applyPlaybackTemplate(templateId, openScoreId) {
