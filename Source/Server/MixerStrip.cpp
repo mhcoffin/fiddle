@@ -809,6 +809,21 @@ void MixerStrip::toggleEditor() {
     onEditorVisibilityChanged();
 }
 
+std::optional<MixerStrip::ProgramInfo> MixerStrip::programInfo() const {
+  auto *processor = instrumentSlot_.activeProcessor();
+  if (!processor)
+    return std::nullopt;
+  AudioProcessingGate::Control control;
+  ProgramInfo info;
+  info.programIndex = processor->getCurrentProgram();
+  info.numPrograms = processor->getNumPrograms();
+  info.programName = processor->getProgramName(info.programIndex);
+  info.programNames.ensureStorageAllocated(info.numPrograms);
+  for (int i = 0; i < info.numPrograms; ++i)
+    info.programNames.add(processor->getProgramName(i));
+  return info;
+}
+
 juce::var MixerStrip::toJson() const {
   auto *obj = new juce::DynamicObject();
   obj->setProperty("id", id);
@@ -867,19 +882,15 @@ juce::var MixerStrip::toJson() const {
   obj->setProperty("unpitchedPercussion",
                    bridgeSectionForInstrument(instrumentEntityId) == BridgeSection::UnpitchedPercussion);
 
-  if (auto *processor = instrumentSlot_.activeProcessor()) {
-    AudioProcessingGate::Control control;
-    int prog = processor->getCurrentProgram();
-    int numProgs = processor->getNumPrograms();
-    juce::String progName = processor->getProgramName(prog);
-    obj->setProperty("programIndex", prog);
-    obj->setProperty("programName", progName);
-    obj->setProperty("numPrograms", numProgs);
+  if (const auto info = programInfo()) {
+    obj->setProperty("programIndex", info->programIndex);
+    obj->setProperty("programName", info->programName);
+    obj->setProperty("numPrograms", info->numPrograms);
 
     // Emit all program names so the UI can show a dropdown.
     juce::Array<juce::var> names;
-    for (int i = 0; i < numProgs; ++i)
-      names.add(processor->getProgramName(i));
+    for (const auto &name : info->programNames)
+      names.add(name);
     obj->setProperty("programNames", names);
   }
 

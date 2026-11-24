@@ -130,6 +130,18 @@ export function registerSetupTools(server: McpServer): void {
       favoritesOnly: favorites_only, limit
     })));
 
+  server.registerTool('fiddle_get_map_details', {
+    title: 'Get map details',
+    description: 'Full contents of an expression map (combinations, keyswitches/CC actions, mutual exclusion groups, timing) or percussion map (entries with instrument, techniques, pitch and keyswitches).',
+    inputSchema: z.object({
+      entity_id: z.string().min(1).describe('Map entity ID from fiddle_list_maps or fiddle_get_mixer'),
+      kind: z.enum(['expression', 'percussion']).optional()
+        .describe('Optional map kind; auto-detected when omitted')
+    }),
+    annotations: readOnly
+  }, async ({ entity_id, kind }) =>
+    callFiddleTool('maps.details', defined({ entityId: entity_id, kind })));
+
   // ── Libraries ──────────────────────────────────────────────────────────
 
   server.registerTool('fiddle_list_libraries', {
@@ -192,7 +204,7 @@ export function registerSetupTools(server: McpServer): void {
 
   server.registerTool('fiddle_get_chairs', {
     title: 'Get chairs',
-    description: 'Chairs (including empty ones) with instrument, role, MIDI port and channel 1-16, kit, layers and bridge (whether Dorico\'s bridge map lets the chair play, with notes not played); kits; and templateStatus.dirty when Dorico\'s template needs reinstalling (templateStatus.projectCopy: the chairs differ from the installed template but the open Dorico project was saved with them, so it needs no reinstall).',
+    description: 'Chairs (including empty ones) with instrument, role, MIDI port and channel 1-16, kit, layers and bridge (whether Dorico\'s bridge map lets the chair play, with notes not played); kits; and templateStatus (dirty when Dorico\'s template needs reinstalling, projectCopy when the open Dorico project already carries these chairs, and downgradedMaps when reinstalling would overwrite newer bridge maps).',
     inputSchema: z.object({
       query: z.string().optional().describe('Words to match in the chair name, instrument, family or kit'),
       chair_id: z.string().min(1).optional(),
@@ -308,7 +320,7 @@ export function registerSetupTools(server: McpServer): void {
 
   server.registerTool('fiddle_install_playback_template', {
     title: 'Install Dorico playback template',
-    description: 'Write Dorico\'s Fiddle playback template for the current chairs. Ask the user first and have them quit Dorico; afterwards they restart it and reapply the template in open projects.',
+    description: 'Write Dorico\'s Fiddle playback template for the current chairs. Check fiddle_get_chairs templateStatus.downgradedMaps first (warn if reinstalling would downgrade newer bridge maps). Ask the user first and have them quit Dorico; afterwards they restart it and reapply the template in open projects.',
     annotations: destructive
   }, async () => callFiddleTool('template.install'));
 

@@ -377,6 +377,7 @@ private:
   AgentResponse agentSaveLibrary(const juce::var &params);
   AgentResponse agentDeleteLibrary(const juce::var &params);
   AgentResponse agentListMaps(const juce::var &params);
+  AgentResponse agentGetMapDetails(const juce::var &params);
   AgentResponse agentCreateChairs(const juce::var &params);
   AgentResponse agentUpdateChair(const juce::var &params);
   AgentResponse agentDeleteChair(const juce::var &params);

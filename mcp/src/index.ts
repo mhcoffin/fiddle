@@ -18,7 +18,7 @@ function createServer(era: 'legacy' | 'modern'): McpServer {
 
   server.registerTool('fiddle_get_status', {
     title: 'Get Fiddle status',
-    description: 'Report whether Fiddle is ready, playing, dirty, or detached, whether Dorico is connected (with connectionWarning when Dorico tried to connect more than one Fiddle), projectRestore (what the user was told when the Dorico project connected: which Fiddle setup loaded, or why not, and what changed since it was saved), plus its current Undo/Redo state.',
+    description: 'Report whether Fiddle is ready, playing, dirty, or detached, whether Dorico is connected (with connectionWarning when Dorico tried to connect more than one Fiddle), metronomeStatus (whether Dorico\'s metronome beat is arriving), projectRestore (what the user was told when the Dorico project connected: which Fiddle setup loaded, or why not, and what changed since it was saved), plus its current Undo/Redo state.',
     annotations: {
       readOnlyHint: true, destructiveHint: false, idempotentHint: true,
       openWorldHint: false
@@ -27,7 +27,7 @@ function createServer(era: 'legacy' | 'modern'): McpServer {
 
   server.registerTool('fiddle_get_mixer', {
     title: 'Get Fiddle mixer',
-    description: 'Layers (with plug-in status: loading, loaded or an error; MIDI channel 1-16, 0 for none), plus group buses and master when unfiltered.',
+    description: 'Layers (plug-in status/bypass/programs, MIDI input port & channel 1-16, pluginMidiChannel, chairBusId, expression & percussion map IDs/play-as, audio balance/inserts/latency, and Lua MIDI scripts), plus chairBuses, groupBuses and master when unfiltered.',
     inputSchema: z.object({
       query: z.string().optional().describe('Words to match in the layer, library, family or chair name'),
       chair_id: z.string().min(1).optional(),

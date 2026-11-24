@@ -132,6 +132,15 @@ struct MixerStrip {
                            HostedPluginSlot::ProgramState &result);
   bool restorePluginProgramState(const HostedPluginSlot::ProgramState &state);
   bool setPluginProgram(int programIndex);
+  struct ProgramInfo {
+    int programIndex = 0;
+    int numPrograms = 0;
+    juce::String programName;
+    juce::StringArray programNames;
+  };
+  /// Message-thread snapshot of the active instrument's built-in VST programs.
+  [[nodiscard]] std::optional<ProgramInfo> programInfo() const;
+
   void setPluginBypassed(bool bypassed) noexcept;
   [[nodiscard]] bool isPluginBypassed() const noexcept;
   [[nodiscard]] HostedPluginStatus pluginStatus() const noexcept;

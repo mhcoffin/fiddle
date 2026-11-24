@@ -18,6 +18,7 @@
 #include "UndoActions.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <set>
@@ -185,6 +186,7 @@ AgentControlServer::Response MainComponent::handleAgentControlRequest(
       {"library.save", member(&MainComponent::agentSaveLibrary)},
       {"library.delete", member(&MainComponent::agentDeleteLibrary)},
       {"maps.list", member(&MainComponent::agentListMaps)},
+      {"maps.details", member(&MainComponent::agentGetMapDetails)},
       {"dorico.instruments.search", member(&MainComponent::agentSearchDoricoInstruments)},
       {"plugins.list", member(&MainComponent::agentListPlugins)},
       {"plugins.scan", member(&MainComponent::agentScanPlugins)},
@@ -259,6 +261,10 @@ juce::var MainComponent::agentStatus() const {
   status->setProperty("libraryHistory", historyJson(libraryUndoManager_));
   status->setProperty("libraryEditorHasUnsavedChanges", libraryDraftDirty_);
   status->setProperty("pluginScanRunning", pluginScanner_.isScanning());
+  const auto metronome = metronomeHealth_.snapshot();
+  status->setProperty("metronomeStatus",
+                      object({{"status", juce::String(metronome.statusString())},
+                              {"dismissed", metronome.dismissed}}));
   return juce::var(status);
 }
 
@@ -268,9 +274,12 @@ juce::var MainComponent::agentLayerSnapshot(const MixerStrip &strip) const {
   layer->setProperty("id", strip.id);
   layer->setProperty("name", strip.layerName);
   layer->setProperty("library", strip.library);
+  layer->setProperty("libraryId", strip.libraryId);
   layer->setProperty("family", strip.family);
   layer->setProperty("chairId", strip.chairId);
+  layer->setProperty("chairBusId", MixerModel::chairBusId(MixerModel::chairBusKey(strip)));
   layer->setProperty("patchId", strip.patchId);
+  layer->setProperty("instrumentEntityId", strip.instrumentEntityId);
   layer->setProperty("directOutputBusId", mixer_.stripOutputBusId(strip.id));
   layer->setProperty("active", state.active);
   layer->setProperty("muted", state.muted);
@@ -280,31 +289,80 @@ juce::var MainComponent::agentLayerSnapshot(const MixerStrip &strip) const {
   const bool hasInput = state.inputPort >= 0 && state.inputChannel >= 0;
   layer->setProperty("midiPort", hasInput ? state.inputPort : -1);
   layer->setProperty("midiChannel", hasInput ? state.inputChannel + 1 : 0);
+  layer->setProperty("pluginMidiChannel", strip.pluginMidiChannel());
   layer->setProperty("gainDb", static_cast<double>(state.gainDb));
   layer->setProperty("peakDb", static_cast<double>(state.peakDb));
   layer->setProperty("pluginUid", strip.pluginUid);
   layer->setProperty("hasPlugin", strip.hasPlugin());
+  layer->setProperty("pluginBypassed", strip.isPluginBypassed());
   layer->setProperty("pluginStatus",
                      HostedPluginSlot::statusName(strip.pluginStatus()));
   layer->setProperty("pluginError", strip.pluginError());
+  if (const auto info = strip.programInfo()) {
+    layer->setProperty("programIndex", info->programIndex);
+    layer->setProperty("programName", info->programName);
+    layer->setProperty("numPrograms", info->numPrograms);
+    juce::Array<juce::var> programNames;
+    for (const auto &name : info->programNames) programNames.add(name);
+    layer->setProperty("programNames", juce::var(programNames));
+  }
+  layer->setProperty("audio", strip.audioEngine().toJson());
   layer->setProperty(
       "expressionMap",
       strip.expressionMap ? juce::String(strip.expressionMap->name) : "");
+  layer->setProperty(
+      "expressionMapId",
+      strip.expressionMap ? juce::String(strip.expressionMap->entityID) : "");
+  layer->setProperty(
+      "percussionMapId",
+      strip.percussionMap ? juce::String(strip.percussionMap->entityId) : "");
+  layer->setProperty(
+      "percussionMapName",
+      strip.percussionMap ? juce::String(strip.percussionMap->name) : "");
+  if (strip.percussionMap) {
+    juce::Array<juce::var> instruments;
+    for (const auto &id : strip.percussionMap->instrumentsInOrder())
+      instruments.add(juce::String(id));
+    bool automaticFallback = false;
+    const auto automatic = strip.percussionMap->instrumentFor(
+        strip.instrumentEntityId.toStdString(), {}, automaticFallback);
+    layer->setProperty("percussionMapInstruments", juce::var(instruments));
+    layer->setProperty("percussionPlayAs", juce::String(strip.percussionPlayAs));
+    layer->setProperty("percussionAutomatic", juce::String(automatic));
+    layer->setProperty("percussionAutomaticFallback", automaticFallback);
+  }
 
+  std::vector<std::shared_ptr<LuaPlugin>> luaPlugins;
   juce::Array<juce::var> luaProcessors;
-  for (const auto &processor : strip.luaPlugins) {
-    auto *item = new juce::DynamicObject();
-    item->setProperty("name", juce::String(processor->meta().name));
-    item->setProperty("loaded", processor->isLoaded());
-    // The layer runs the copy saved with the version; this says whether the
-    // file on disk still matches it (docs/lua-scripts.md).
-    item->setProperty("fileStatus", juce::String(LuaPlugin::fileStatusName(processor->fileStatus())));
-    item->setProperty("enabled", processor->isEnabled());
-    {
-      auto midiLock = strip.lockMidiState();
+  {
+    auto midiLock = strip.lockMidiState();
+    luaPlugins = strip.luaPlugins;
+    for (std::size_t index = 0; index < luaPlugins.size(); ++index) {
+      const auto &processor = luaPlugins[index];
+      const auto &meta = processor->meta();
+      auto *item = new juce::DynamicObject();
+      item->setProperty("index", static_cast<int>(index));
+      item->setProperty("name", juce::String(meta.name));
+      item->setProperty("filePath", juce::String(processor->filePath()));
+      item->setProperty(
+          "fileName",
+          juce::String(std::filesystem::path(processor->filePath()).filename().string()));
+      item->setProperty("loaded", processor->isLoaded());
+      if (!processor->isLoaded())
+        item->setProperty("loadError", juce::String::fromUTF8(processor->lastError().c_str()));
+      item->setProperty("enabled", processor->isEnabled());
       item->setProperty("params", luaParamsToVar(*processor));
+      luaProcessors.add(juce::var(item));
     }
-    luaProcessors.add(juce::var(item));
+  }
+  for (std::size_t index = 0; index < luaPlugins.size(); ++index) {
+    auto *item = luaProcessors.getReference(static_cast<int>(index)).getDynamicObject();
+    // The layer runs the copy saved with the version; fileStatus() reads the
+    // disk, so run it outside midiStateMutex_ (docs/lua-scripts.md).
+    item->setProperty("fileStatus", juce::String(LuaPlugin::fileStatusName(luaPlugins[index]->fileStatus())));
+    const auto &fileErr = luaPlugins[index]->fileError();
+    if (!fileErr.empty())
+      item->setProperty("fileError", juce::String::fromUTF8(fileErr.c_str()));
   }
   layer->setProperty("luaProcessors", juce::var(luaProcessors));
   return juce::var(layer);
@@ -317,6 +375,8 @@ juce::var MainComponent::agentMixerSnapshot() {
   for (const auto *strip : mixer_.getAllStrips())
     layers.add(agentLayerSnapshot(*strip));
   snapshot->setProperty("layers", juce::var(layers));
+  snapshot->setProperty("chairBuses",
+                        juce::JSON::parse(mixer_.chairBusesToJson()));
   snapshot->setProperty("groupBuses",
                         juce::JSON::parse(mixer_.groupBusesToJson()));
   snapshot->setProperty("master", mixer_.masterAudio().toJson());
@@ -332,10 +392,10 @@ AgentControlServer::Response MainComponent::agentGetMixer(const juce::var &param
   if (query.isEmpty() && chairId.isEmpty() && layerId.isEmpty())
     return Response::success(agentMixerSnapshot());
   std::map<juce::String, juce::String> chairNames;
-  if (auto *repository = db_.getLibraryRoutingRepository())
-    for (const auto &chair : repository->listChairs())
-      chairNames[juce::String(chair.id)] = juce::String(chair.name);
-  auto snapshot = agentMixerSnapshot();
+  if (query.isNotEmpty())
+    if (auto *repository = db_.getLibraryRoutingRepository())
+      for (const auto &chair : repository->listChairs())
+        chairNames[juce::String(chair.id)] = juce::String(chair.name);
   juce::Array<juce::var> layers;
   for (const auto *strip : mixer_.getAllStrips()) {
     if (chairId.isNotEmpty() && strip->chairId != chairId) continue;
@@ -346,11 +406,10 @@ AgentControlServer::Response MainComponent::agentGetMixer(const juce::var &param
       continue;
     layers.add(agentLayerSnapshot(*strip));
   }
-  auto *filtered = snapshot.getDynamicObject();
+  auto *filtered = new juce::DynamicObject();
+  filtered->setProperty("status", agentStatus());
   filtered->setProperty("layers", juce::var(layers));
-  filtered->removeProperty("groupBuses");
-  filtered->removeProperty("master");
-  return Response::success(snapshot);
+  return Response::success(juce::var(filtered));
 }
 
 juce::var MainComponent::agentLayerResult(const juce::String &stripId,
@@ -976,6 +1035,85 @@ AgentControlServer::Response MainComponent::agentListMaps(const juce::var &param
   result->setProperty("matchedCount", matched);
   result->setProperty("truncated", matched > limit);
   return Response::success(juce::var(result));
+}
+
+AgentControlServer::Response MainComponent::agentGetMapDetails(const juce::var &params) {
+  const auto entityId = text(params, "entityId");
+  if (entityId.isEmpty())
+    return Response::failure("entityId is required");
+  std::optional<LibraryMapKind> kind;
+  if (text(params, "kind").isNotEmpty()) {
+    kind = libraryMapKindFromName(text(params, "kind").toStdString());
+    if (!kind)
+      return Response::failure("kind must be expression or percussion");
+  }
+
+  auto *repository = db_.getLibraryRoutingRepository();
+  const auto countUsage = [&](LibraryMapKind mapKind) {
+    int count = 0;
+    if (repository)
+      for (const auto &use : repository->listMapUsage())
+        if (use.kind == mapKind && use.entityId == entityId.toStdString()) ++count;
+    return count;
+  };
+
+  auto tryExpression = [&]() -> std::optional<juce::var> {
+    if (!expressionMapCommandService_)
+      return std::nullopt;
+    auto details = expressionMapCommandService_->details(entityId);
+    auto *obj = details.getDynamicObject();
+    if (!obj || !static_cast<bool>(obj->getProperty("found")))
+      return std::nullopt;
+    obj->setProperty("kind", "expression");
+    obj->setProperty("entityId", entityId);
+    if (repository) {
+      if (const auto row = repository->getMap(LibraryMapKind::expression, entityId.toStdString())) {
+        obj->setProperty("favorite", row->favorite);
+        if (obj->getProperty("sourcePath").toString().isEmpty())
+          obj->setProperty("sourcePath", juce::String(row->sourcePath));
+      }
+      obj->setProperty("usedBy", countUsage(LibraryMapKind::expression));
+    }
+    return details;
+  };
+
+  juce::String percussionParseError;
+  auto tryPercussion = [&]() -> std::optional<juce::var> {
+    if (!repository)
+      return std::nullopt;
+    const auto row = repository->getMap(LibraryMapKind::percussion, entityId.toStdString());
+    if (!row)
+      return std::nullopt;
+    const auto map = compilePercussionMap(juce::String::fromUTF8(row->xml.c_str()));
+    if (!map) {
+      percussionParseError = "Percussion map could not be read: " + entityId;
+      return std::nullopt;
+    }
+    auto details = map->toJson();
+    auto *obj = details.getDynamicObject();
+    obj->setProperty("found", true);
+    obj->setProperty("kind", "percussion");
+    obj->setProperty("favorite", row->favorite);
+    obj->setProperty("sourcePath", juce::String(row->sourcePath));
+    obj->setProperty("usedBy", countUsage(LibraryMapKind::percussion));
+    juce::Array<juce::var> instruments;
+    for (const auto &id : map->instrumentsInOrder())
+      instruments.add(juce::String(id));
+    obj->setProperty("instruments", juce::var(instruments));
+    return details;
+  };
+
+  if (!kind || *kind == LibraryMapKind::expression) {
+    if (auto details = tryExpression())
+      return Response::success(*details);
+  }
+  if (!kind || *kind == LibraryMapKind::percussion) {
+    if (auto details = tryPercussion())
+      return Response::success(*details);
+    if (percussionParseError.isNotEmpty())
+      return Response::failure(percussionParseError);
+  }
+  return Response::failure("Map not found: " + entityId);
 }
 
 // ── Libraries ────────────────────────────────────────────────────────────

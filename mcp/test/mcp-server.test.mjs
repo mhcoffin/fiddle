@@ -129,7 +129,7 @@ test('MCP adapter advertises tools and calls the Fiddle bridge', async () => {
     const tool = name => listed.tools.find(item => item.name === name);
     for (const name of ['fiddle_search_dorico_instruments', 'fiddle_list_plugins',
       'fiddle_find_patches',
-      'fiddle_list_maps', 'fiddle_list_libraries', 'fiddle_get_library',
+      'fiddle_list_maps', 'fiddle_get_map_details', 'fiddle_list_libraries', 'fiddle_get_library',
       'fiddle_get_chairs', 'fiddle_get_bridge_maps'])
       assert.equal(tool(name)?.annotations?.readOnlyHint, true, name);
     for (const name of ['fiddle_delete_chair', 'fiddle_delete_kit',
@@ -158,6 +158,10 @@ test('MCP adapter advertises tools and calls the Fiddle bridge', async () => {
       'maps.list', { kind: 'expression', favoritesOnly: true });
     await call('fiddle_list_maps', { instrument_entity_id: 'instrument.drum.hihat' },
       'maps.list', { instrumentEntityId: 'instrument.drum.hihat' });
+    await call('fiddle_get_map_details', { entity_id: 'xmap.user.strings' },
+      'maps.details', { entityId: 'xmap.user.strings' });
+    await call('fiddle_get_map_details', { entity_id: 'drumkit.snare', kind: 'percussion' },
+      'maps.details', { entityId: 'drumkit.snare', kind: 'percussion' });
     await call('fiddle_find_patches',
       { query: 'flute', instrument_entity_id: 'instrument.wind.flutes.flute', plugin_uid: 3, limit: 9 },
       'patches.find',
