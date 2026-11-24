@@ -6277,6 +6277,13 @@ MainComponent::TemplateInstallResult MainComponent::installChairPlaybackTemplate
   if (chairs.empty()) {
     return {false, "Add at least one chair before installing"};
   }
+  if (const auto status = templateStatus(); !status.downgradedMaps.empty()) {
+    juce::StringArray parts;
+    for (const auto &d : status.downgradedMaps)
+      parts.add(d.label + " (r" + juce::String(d.currentRevision) + " vs installed r" + juce::String(d.installedRevision) + ")");
+    return {false, "Error: Installing now would downgrade Dorico's bridge maps: " + parts.joinIntoString(", ") +
+                       ". Update this project's bridge maps first."};
+  }
 
   const auto &browserInstruments = instrumentBrowser_.getInstruments();
   std::map<juce::String, const BrowsableInstrument *> browserByEntity;
@@ -6394,13 +6401,15 @@ MainComponent::TemplateInstallResult MainComponent::installChairPlaybackTemplate
   pushMixerState();
 
   auto &record = installedTemplate();
-  record.recordInstall(chairTemplateLines());
+  record.recordInstall(chairTemplateLines(),
+                       bridgeMapCommands_ ? bridgeMapCommands_->assignedSectionRevisions()
+                                          : PlaybackTemplateRecord::SectionRevisions{});
   refreshBridgeArchive(); // the revisions just installed
   if (!record.save(FiddleConfig::getAppDataDir().getChildFile("installed-playback-template.json")))
     juce::Logger::writeToLog("Could not save the installed playback template record");
   broadcastTemplateDirty();
   return {true, "Installed playback template with " +
-                    juce::String((int)chairs.size()) + " chairs. Restart Dorico and apply the Fiddle playback template, then verify the assigned maps in Bridge maps."};
+                    juce::String((int)chairs.size()) + " chairs. Restart Dorico and reapply the Fiddle playback template in open projects."};
 }
 
 PlaybackTemplateRecord &MainComponent::installedTemplate() {
@@ -6441,8 +6450,30 @@ MainComponent::templateLinesForVersion(const versioning::VersionId &versionId) {
 }
 
 PlaybackTemplateRecord::Status MainComponent::templateStatus() {
-  return installedTemplate().compare(chairTemplateLines(),
-                                     projectTemplate_ ? &*projectTemplate_ : nullptr);
+  auto &record = installedTemplate();
+  auto status = record.compare(chairTemplateLines(),
+                               projectTemplate_ ? &*projectTemplate_ : nullptr);
+  if (status.known && bridgeMapCommands_) {
+    const auto installedRevs = record.installedSectionRevisions(
+        [this](const juce::String &entityId, const juce::String &mapHash) -> std::pair<juce::String, int> {
+          const auto *info = bridgeSectionInfo(bridgeSectionForInstrument(entityId));
+          if (!info) return {{}, 0};
+          return {info->key, bridgeMapCommands_->revisionForHash(mapHash)};
+        });
+    PlaybackTemplateRecord::SectionRevisions plannedRevs;
+    std::map<juce::String, juce::String> labels;
+    if (auto *repository = db_.getLibraryRoutingRepository()) {
+      for (const auto &chair : repository->listChairs()) {
+        if (chair.flatIndex <= 0) continue; // matches applyChairSections(): unassigned or metronome (port 0, ch 1)
+        const auto *info = bridgeSectionInfo(bridgeSectionForInstrument(juce::String(chair.instrumentEntityId)));
+        if (!info || plannedRevs.count(info->key)) continue;
+        plannedRevs[info->key] = bridgeMapCommands_->plannedSectionRevision(info->key);
+        labels[info->key] = info->label;
+      }
+    }
+    status.downgradedMaps = PlaybackTemplateRecord::findDowngradedMaps(installedRevs, plannedRevs, labels);
+  }
+  return status;
 }
 
 void MainComponent::broadcastTemplateDirty() {

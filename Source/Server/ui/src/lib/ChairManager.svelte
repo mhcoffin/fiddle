@@ -4,8 +4,8 @@
     import { populateScoreOrder } from "./orchestralOrder.js";
     import { groupChairs, searchDoricoInstruments, suggestedChairName, suggestedChairRole } from "./chairModel.js";
     import { isKitInstrument, kitChairNames, kitPayload, suggestedKitName } from "./kitModel.js";
-    import { bridgeForChair, isPlaying, mapName, statusTitle, verificationText, withheldText } from "./bridgeStatus.js";
-    import { canInstallTemplate, chairTemplateNote, parseTemplateStatus, templateBanner } from "./templateStatus.js";
+    import { bridgeForChair, mapName, statusTitle, statusTone, verificationText, withheldText } from "./bridgeStatus.js";
+    import { chairTemplateNote, parseTemplateStatus, templateSummary } from "./templateStatus.js";
     import BridgeMaps from "./BridgeMaps.svelte";
 
     let { onClose = () => {} } = $props();
@@ -27,12 +27,11 @@
         .filter((instrument) => !isKitInstrument(instrument)));
     let kitDraftNames = $derived(kitDraft ? kitChairNames(kitDraft.entityIds, instruments) : []);
     let templateStatus = $state(parseTemplateStatus(true));
-    let canInstall = $derived(canInstallTemplate(templateStatus));
-    let banner = $derived(templateBanner(templateStatus));
     let installing = $state(false);
     let message = $state("");
     let undoState = $state({ canUndo: false, canRedo: false, undoDescription: "", redoDescription: "" });
     let bridgeState = $state({ documents: [], assignments: [], sections: [], error: "" });
+    let summary = $derived(templateSummary(templateStatus, bridgeState, chairs.length));
     let groups = $derived(groupChairs(chairs));
     let results = $derived(searchDoricoInstruments(instruments, query));
 
@@ -160,10 +159,15 @@
     };
 
     const installTemplate = () => {
-        if (installing || chairs.length === 0) return;
+        if (installing || !summary.canInstall) return;
         installing = true;
         message = "";
         dispatchCpp("installChairTemplate");
+    };
+
+    const updateAllBridgeMaps = () => {
+        if (bridgeState.busy) return;
+        dispatchCpp("useBuiltInBridgeMaps");
     };
 
 </script>
@@ -206,10 +210,10 @@
         <span>MIDI destination</span>
         <strong>Port {chair.port + 1} · Channel {chair.channel + 1}</strong>
         {#if chairTemplateNote(templateStatus, chair.id)}
-            <span class="bridge warn" title="Dorico's playback template doesn't match this chair. With Dorico closed, choose Install Playback Template, then reapply the Fiddle template in open projects.">{chairTemplateNote(templateStatus, chair.id)}</span>
+            <span class="bridge warn" title="This chair doesn’t match Dorico’s installed playback template yet. Close Dorico, click Install Playback Template, then reapply the Fiddle template in open projects.">{chairTemplateNote(templateStatus, chair.id)}</span>
         {:else if bridgeForChair(bridgeState, chair)}
             {@const bridge = bridgeForChair(bridgeState, chair)}
-            <span class="bridge" class:warn={!isPlaying(bridge)} title={statusTitle(bridge)}>{`${mapName(bridge)} · ${verificationText(bridge)}${withheldText(bridge)}`}</span>
+            <span class={`bridge ${statusTone(bridge)}`} title={statusTitle(bridge)}>{`${mapName(bridge)} · ${verificationText(bridge)}${withheldText(bridge)}`}</span>
         {/if}
     </div>
     <button
@@ -233,7 +237,7 @@
         <header>
             <div>
                 <h2>Chair Manager</h2>
-                <p>Define the destinations Dorico sends to. Sound layers are assigned separately.</p>
+                <p>Define the instruments Dorico sends to Fiddle. Sound layers are assigned separately in the mixer.</p>
             </div>
             <div class="header-actions">
                 <button disabled={!undoState.canUndo}
@@ -242,38 +246,54 @@
                 <button disabled={!undoState.canRedo}
                     title={undoState.redoDescription ? `Redo: ${undoState.redoDescription}` : "Nothing to redo"}
                     onclick={() => dispatchCpp("redo")}>Redo</button>
-                <button
-                    class="install"
-                    onclick={installTemplate}
-                    disabled={installing || chairs.length === 0 || !canInstall}
-                    title={chairs.length === 0 ? "Add a chair first" : "Install these chairs in Dorico"}
-                >{installing ? "Installing…" : "Install Playback Template"}</button>
                 <button onclick={onClose}>Close</button>
             </div>
         </header>
 
         <div class="content">
-            <div class="intro-row">
-                <div>
-                    <h3>Dorico chairs</h3>
-                    <p>{chairs.length} {chairs.length === 1 ? "destination" : "destinations"}</p>
-                    <p>Installing gives each orchestral or fretted chair its section’s bridge map. Restart Dorico and apply the Fiddle playback template after installation.</p>
+            <section class={`dorico-card ${summary.tone}`} aria-label="Dorico playback template">
+                <div class="dorico-main">
+                    <div class="dorico-copy" role="status">
+                        <div class="dorico-title-row">
+                            <span class={`status-badge ${summary.tone}`}>{summary.badge}</span>
+                            <strong>{summary.title}</strong>
+                        </div>
+                        <p class="dorico-detail">{summary.detail}</p>
+                    </div>
+                    <div class="dorico-actions">
+                        {#if summary.canUpdateMaps}
+                            <button
+                                class:primary={!summary.canInstall}
+                                disabled={bridgeState.busy}
+                                title={bridgeState.busy ? "Stop playback before updating bridge maps" : "Switch this project to Fiddle’s latest built-in bridge maps"}
+                                onclick={updateAllBridgeMaps}
+                            >Update Bridge Maps</button>
+                        {/if}
+                        <button
+                            class="install"
+                            onclick={installTemplate}
+                            disabled={installing || !summary.canInstall}
+                            title={summary.installTooltip}
+                        >{installing ? "Installing…" : "Install Playback Template"}</button>
+                    </div>
                 </div>
-                <button class="primary" onclick={openAdd}>Add Chair</button>
-            </div>
-
-            <BridgeMaps {bridgeState} />
-
-            {#if banner}
-                <div class="template-warning" class:info={banner.info} role="status">
-                    <strong>{banner.title}</strong>
-                    <span>{banner.detail}</span>
-                </div>
-            {/if}
+                {#if bridgeState.error}
+                    <div class="dorico-error" role="alert">{bridgeState.error}</div>
+                {/if}
+                <BridgeMaps {bridgeState} />
+            </section>
 
             {#if message}
                 <div class:error={message.startsWith("Error") || message.startsWith("Could") || message.startsWith("Add ")} class="message">{message}</div>
             {/if}
+
+            <div class="chairs-header">
+                <div class="chairs-title">
+                    <h3>Dorico chairs</h3>
+                    <span class="count-pill">{chairs.length}</span>
+                </div>
+                <button class="primary" onclick={openAdd}>Add Chair</button>
+            </div>
 
             {#if chairs.length === 0}
                 <div class="empty">
@@ -443,23 +463,51 @@
     .content { flex: 1; min-height: 0; }
     @media (max-width: 650px) { .header-actions { flex-wrap: wrap; } header { padding: 16px; } .content { padding: 16px; } }
     .panel { position:relative; margin:0; padding:0; width:100%; max-width:none; height:100vh; max-height:none; box-sizing:border-box; display:flex; flex-direction:column; border:0; border-radius:0; background:#0b1220; color:#e2e8f0; overflow:hidden; }
-    header,.header-actions,.intro-row,.family-heading,.chair-row,.add-heading,.add-footer { display:flex; align-items:center; }
-    header { justify-content:space-between; gap:24px; padding:22px 26px; border-bottom:1px solid #273449; background:#111c2e; }
+    header,.header-actions,.chairs-header,.chairs-title,.family-heading,.chair-row,.add-heading,.add-footer { display:flex; align-items:center; }
+    header { justify-content:space-between; gap:24px; padding:20px 26px; border-bottom:1px solid #273449; background:#111c2e; }
     h2,h3,h4,p { margin:0; } h2 { font-size:1.45rem; color:#f8fafc; } h3 { font-size:1.05rem; color:#f1f5f9; } h4 { font-size:.9rem; text-transform:uppercase; letter-spacing:.08em; color:#94a3b8; }
     p { margin-top:4px; color:#94a3b8; font-size:.86rem; }
     .header-actions { gap:10px; }
     button,input { font:inherit; box-sizing:border-box; }
-    button { min-height:38px; padding:8px 13px; border:1px solid #475569; border-radius:6px; background:#172337; color:#e2e8f0; cursor:pointer; }
-    button:hover:not(:disabled) { border-color:#7dd3fc; background:#1e3048; } button:disabled { opacity:.4; cursor:default; }
+    button { min-height:36px; padding:7px 13px; border:1px solid #475569; border-radius:6px; background:#172337; color:#e2e8f0; cursor:pointer; }
+    button:hover:not(:disabled) { border-color:#7dd3fc; background:#1e3048; } button:disabled { opacity:.42; cursor:default; }
     .install,.primary { background:#075985; border-color:#38bdf8; color:#f0f9ff; font-weight:650; }
-    .content { padding:24px 26px 36px; overflow-y:auto; }
-    .intro-row { justify-content:space-between; margin-bottom:18px; }
-    .template-warning { display:flex; flex-direction:column; gap:3px; margin-bottom:16px; padding:13px 15px; border:1px solid rgba(251,191,36,.45); border-radius:7px; background:rgba(251,191,36,.09); }
-    .template-warning strong { color:#fde68a; }
-    .template-warning span { color:#cbd5e1; font-size:.8rem; }
-    .template-warning.info { border-color:rgba(96,165,250,.45); background:rgba(96,165,250,.09); }
-    .template-warning.info strong { color:#bfdbfe; }
-    .message { margin-bottom:16px; padding:10px 13px; border:1px solid rgba(34,197,94,.35); border-radius:6px; background:rgba(34,197,94,.1); color:#86efac; }
+    .install:disabled { background:#172337; border-color:#334155; color:#94a3b8; font-weight:500; opacity:.7; }
+    .content { padding:20px 26px 36px; overflow-y:auto; }
+    .dorico-card {
+        margin-bottom:20px; border:1px solid #26364d; border-radius:10px; background:#0f1929; overflow:hidden;
+    }
+    .dorico-card.warn { border-color:rgba(251,191,36,.42); background:linear-gradient(180deg, rgba(251,191,36,.08), #0f1929 90px); }
+    .dorico-card.info { border-color:rgba(96,165,250,.4); background:linear-gradient(180deg, rgba(96,165,250,.08), #0f1929 90px); }
+    .dorico-card.ok { border-color:rgba(74,222,128,.28); background:linear-gradient(180deg, rgba(34,197,94,.06), #0f1929 80px); }
+    .dorico-main { display:flex; align-items:center; justify-content:space-between; gap:18px; padding:14px 16px; flex-wrap:wrap; }
+    .dorico-copy { flex:1; min-width:240px; }
+    .dorico-title-row { display:flex; align-items:center; gap:9px; flex-wrap:wrap; }
+    .dorico-title-row strong { font-size:.94rem; color:#f1f5f9; }
+    .dorico-card.warn .dorico-title-row strong { color:#fde68a; }
+    .dorico-card.info .dorico-title-row strong { color:#bfdbfe; }
+    .dorico-card.ok .dorico-title-row strong { color:#dcfce7; }
+    .dorico-detail { margin-top:5px; color:#cbd5e1; font-size:.82rem; line-height:1.45; }
+    .status-badge {
+        display:inline-block; padding:2px 8px; border-radius:10px; font-size:.72rem; font-weight:650;
+        letter-spacing:.02em; white-space:nowrap;
+    }
+    .status-badge.ok { background:rgba(34,197,94,.16); color:#86efac; }
+    .status-badge.info { background:rgba(96,165,250,.18); color:#93c5fd; }
+    .status-badge.warn { background:rgba(251,191,36,.18); color:#fcd34d; }
+    .status-badge.neutral { background:#1e293b; color:#cbd5e1; }
+    .dorico-actions { display:flex; align-items:center; gap:9px; flex-wrap:wrap; flex-shrink:0; }
+    .dorico-error {
+        margin:0 16px 12px; padding:8px 11px; border:1px solid rgba(248,113,113,.4); border-radius:6px;
+        background:rgba(248,113,113,.1); color:#fca5a5; font-size:.8rem;
+    }
+    .chairs-header { justify-content:space-between; gap:12px; margin-bottom:12px; }
+    .chairs-title { gap:9px; }
+    .count-pill {
+        min-width:24px; padding:2px 8px; border-radius:12px; background:#1e293b; text-align:center;
+        color:#cbd5e1; font-size:.78rem; font-variant-numeric:tabular-nums;
+    }
+    .message { margin-bottom:16px; padding:10px 13px; border:1px solid rgba(34,197,94,.35); border-radius:6px; background:rgba(34,197,94,.1); color:#86efac; font-size:.84rem; }
     .message.error { border-color:rgba(248,113,113,.4); background:rgba(248,113,113,.1); color:#fca5a5; }
     .empty { min-height:220px; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:8px; border:1px dashed #334155; border-radius:10px; color:#cbd5e1; text-align:center; }
     .empty span { max-width:520px; color:#94a3b8; }
@@ -480,7 +528,12 @@
     /* Fixed width, so a short or missing status doesn't shift the column. */
     .midi { width:260px; flex-shrink:0; display:flex; flex-direction:column; gap:4px; font-variant-numeric:tabular-nums; }
     .midi strong { font-size:.88rem; }
-    .midi .bridge { max-width:260px; } .midi .bridge.warn { color:#f8bd9d; }
+    .midi .bridge { max-width:260px; line-height:1.35; }
+    .midi .bridge.idle { color:#94a3b8; }
+    .midi .bridge.ok { color:#86efac; }
+    .midi .bridge.info { color:#93c5fd; }
+    .midi .bridge.warn { color:#fbbf24; }
+    .midi .bridge.error { color:#fca5a5; }
     .delete { min-width:116px; } .delete.confirm { border-color:#f87171; background:#7f1d1d; color:#fee2e2; }
     .add-backdrop { position:absolute; inset:0; z-index:2; display:flex; align-items:center; justify-content:center; padding:40px; background:rgba(2,6,23,.82); }
     .add-dialog { width:min(680px, 100%); max-height:calc(100% - 40px); display:flex; flex-direction:column; padding:24px; border:1px solid #3b4b61; border-radius:12px; background:#111c2e; box-shadow:0 24px 60px rgba(0,0,0,.5); }
@@ -512,5 +565,5 @@
     .kit-draft-row span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#94a3b8; font-size:.74rem; }
     .kit-draft-row button { min-height:30px; padding:4px 10px; font-size:.78rem; }
     .kit-search-results { height:auto; max-height:200px; }
-    @media (max-width:800px) { .panel { width:100%; } header { align-items:flex-start; } .header-actions { flex-direction:column; align-items:stretch; } .chair-row { align-items:stretch; flex-direction:column; } .chair-name,.midi { width:100%; } }
+    @media (max-width:800px) { .panel { width:100%; } header { align-items:flex-start; } .header-actions { flex-wrap:wrap; } .dorico-copy { min-width:0; } .chair-row { align-items:stretch; flex-direction:column; } .chair-name,.midi { width:100%; } .midi .bridge { max-width:none; } }
 </style>

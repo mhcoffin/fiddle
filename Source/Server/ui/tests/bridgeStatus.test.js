@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { bridgeForChair, counterText, isPlaying, mapName, statusTitle, verificationText, withheldText } from "../src/lib/bridgeStatus.js";
+import { bridgeForChair, counterText, isPlaying, mapName, statusTitle, statusTone, verificationText, withheldText } from "../src/lib/bridgeStatus.js";
 
 const state = {
     documents: [{ hash: "s", name: "Strings r4" }],
@@ -19,62 +19,79 @@ test("the map is named once", () => {
     assert.equal(mapName({ label: "Bridge map" }), "Bridge map");
 });
 
-test("status text distinguishes version check, attestation and mismatch in plain words", () => {
+test("status text and tones distinguish idle waiting, verified, and mismatch cleanly", () => {
     const a = state.assignments[0];
-    assert.equal(verificationText(a), "Play to check the version");
+    assert.equal(verificationText(a), "Checks on playback");
+    assert.equal(statusTone(a), "idle");
     assert.equal(isPlaying(a), false);
-    assert.equal(verificationText({ ...a, beacon: "matched" }), "✓ Dorico has this version");
-    assert.equal(isPlaying({ ...a, beacon: "matched" }), true);
-    assert.equal(verificationText({ ...a, beacon: "unsupported", verified: true }), "✓ Confirmed from an export");
-    assert.equal(verificationText({ ...a, beacon: "unsupported" }), "Not checked · its notes are muted");
+    const matched = { ...a, beacon: "matched" };
+    assert.equal(verificationText(matched), "✓ Verified");
+    assert.equal(statusTone(matched), "ok");
+    assert.equal(isPlaying(matched), true);
+    const attested = { ...a, beacon: "unsupported", verified: true };
+    assert.equal(verificationText(attested), "✓ Verified from export");
+    assert.equal(statusTone(attested), "ok");
+    const attestedAbsent = { ...a, beacon: "absent", verified: true, othersReported: true };
+    assert.equal(verificationText(attestedAbsent), "✓ Verified from export");
+    assert.equal(statusTone(attestedAbsent), "ok");
+    const unverified = { ...a, beacon: "unsupported" };
+    assert.equal(verificationText(unverified), "Unverified · muted");
+    assert.equal(statusTone(unverified), "error");
     assert.equal(isPlaying({ ...a, beacon: "mismatched", verified: true }), false);
     const mismatched = { ...a, beacon: "mismatched", receivedBeacon: [1, 2] };
-    assert.equal(verificationText(mismatched), "Dorico has a different version · its notes are muted");
+    assert.equal(verificationText(mismatched), "Wrong map version in Dorico · muted");
+    assert.equal(statusTone(mismatched), "error");
     // The numbers and the fix are in the tooltip, not the row.
     assert.match(statusTitle(mismatched), /version ID 1\/2, but Fiddle installed 9\/8/);
     assert.match(statusTitle(mismatched), /Install Playback Template/);
-    assert.match(statusTitle({ ...a, beacon: "matched" }), /keyswitches 126\/127/);
+    assert.match(statusTitle(matched), /keyswitches 126\/127/);
     for (const text of [verificationText(a), verificationText(mismatched), statusTitle(mismatched)])
         assert.doesNotMatch(text, /beacon|withheld/i, "no internal jargon");
 });
 
-test("another revision the project has plays, and says so", () => {
+test("another revision the project has plays with info tone, and says so", () => {
     const a = state.assignments[0];
     const older = { ...a, beacon: "matched", otherRevision: true, playingRevision: 3, assignedRevision: 4 };
-    assert.equal(verificationText(older), "✓ Dorico has an older version (r3) · playing it");
-    assert.equal(verificationText({ ...older, playingRevision: 5 }), "✓ Dorico has a newer version (r5) · playing it");
+    assert.equal(verificationText(older), "✓ Playing Dorico's r3 map");
+    assert.equal(statusTone(older), "info");
+    assert.equal(verificationText({ ...older, playingRevision: 5 }), "✓ Playing Dorico's r5 map");
     assert.equal(isPlaying(older), true);
     assert.match(statusTitle(older), /revision 3 of this map/);
     assert.match(statusTitle(older), /nothing needs doing/);
     // A beacon that matches several old revisions is muted, and says why.
     const ambiguous = { ...a, beacon: "mismatched", receivedBeacon: [1, 2], ambiguousRevision: true };
     assert.equal(isPlaying(ambiguous), false);
+    assert.equal(statusTone(ambiguous), "error");
     assert.match(statusTitle(ambiguous), /more than one revision/);
     for (const text of [verificationText(older), statusTitle(older), statusTitle(ambiguous)])
         assert.doesNotMatch(text, /beacon|withheld/i, "no internal jargon");
 });
 
-test("a chair Dorico skips while others report needs the template reapplied", () => {
+test("a chair Dorico skips while others report warns and asks to reapply the template", () => {
     const twoChairs = { ...state, assignments: [
         { port: 1, channel: 3, hash: "s", beacon: "absent", receivedBeacon: [-1, -1], expectedBeacon: [9, 8] },
         { port: 1, channel: 4, hash: "s", beacon: "absent", receivedBeacon: [-1, -1], expectedBeacon: [9, 8] },
     ] };
-    // Nothing has played: both wait.
-    assert.equal(verificationText(bridgeForChair(twoChairs, { port: 1, channel: 2 })), "Play to check the version");
+    // Nothing has played: both wait quietly (idle, not warn).
+    const idleChair = bridgeForChair(twoChairs, { port: 1, channel: 2 });
+    assert.equal(verificationText(idleChair), "Checks on playback");
+    assert.equal(statusTone(idleChair), "idle");
     // The other chair reported; this one got nothing.
     twoChairs.assignments[1] = { ...twoChairs.assignments[1], beacon: "matched", receivedBeacon: [9, 8] };
     const skipped = bridgeForChair(twoChairs, { port: 1, channel: 2 });
-    assert.equal(verificationText(skipped), "Dorico isn't sending to this chair · reapply the playback template in this project");
+    assert.equal(verificationText(skipped), "Not receiving from Dorico · reapply template");
+    assert.equal(statusTone(skipped), "warn");
     assert.match(statusTitle(skipped), /restart it; then reapply the Fiddle playback template/);
     assert.equal(isPlaying(skipped), false);
-    assert.equal(verificationText(bridgeForChair(twoChairs, { port: 1, channel: 3 })), "✓ Dorico has this version");
+    assert.equal(verificationText(bridgeForChair(twoChairs, { port: 1, channel: 3 })), "✓ Verified");
 });
 
-test("notes not played say why", () => {
+test("notes not played say why and elevate playing tone to warn", () => {
     const playing = { ...state.assignments[0], beacon: "matched" };
     assert.equal(withheldText(playing), "");
-    assert.equal(withheldText({ ...playing, withheldNotes: 2, withheldByReason: { outsideRange: 2 } }),
-        " · 2 notes not played (outside the instrument's range)");
+    const outOfRange = { ...playing, withheldNotes: 2, withheldByReason: { outsideRange: 2 } };
+    assert.equal(withheldText(outOfRange), " · 2 notes not played (outside the instrument's range)");
+    assert.equal(statusTone(outOfRange), "warn");
     assert.equal(withheldText({ ...playing, withheldNotes: 1, lastWithheldReason: "baseUnknown" }),
         " · 1 note not played (arrived before the starting articulation)");
     const mixed = { ...playing, withheldNotes: 4, withheldByReason: { baseUnknown: 1, outsideRange: 3 } };

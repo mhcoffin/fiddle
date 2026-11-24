@@ -1076,17 +1076,37 @@ try {
     const chairPage = await openTool("chairs");
     await chairPage.evaluate(chairs => { window.fixtureChairs = chairs; }, await page.evaluate(() => window.fixtureChairs));
     const manager = chairPage.getByRole("dialog", { name: "Chair Manager", exact: true });
-    assert.match(await manager.innerText(), /Installing gives each orchestral or fretted chair its section’s bridge map/);
     await chairPage.evaluate(() => {
         window.__dispatchFromCpp({ type: "setChairState", data: window.fixtureChairs });
         window.__dispatchFromCpp({ type: "setUndoState", data: {
             canUndo: true, canRedo: false, undoDescription: "Edit chair 'New flute'", redoDescription: "",
         } });
     });
-    // Each chair shows its bridge map and live status; others use the universal map.
-    const bridgeState = {
+    // The Dorico card sits at the top, and Add Chair sits directly above the chair groups.
+    const topOrder = await manager.evaluate((dialog) => {
+        const card = dialog.querySelector(".dorico-card").getBoundingClientRect();
+        const chairsHeader = dialog.querySelector(".chairs-header").getBoundingClientRect();
+        const groups = dialog.querySelector(".groups").getBoundingClientRect();
+        return { cardBottom: card.bottom, headerTop: chairsHeader.top, headerBottom: chairsHeader.bottom, groupsTop: groups.top };
+    });
+    assert.ok(topOrder.cardBottom <= topOrder.headerTop && topOrder.headerBottom <= topOrder.groupsTop,
+        `Dorico card above Chairs header directly above groups: ${JSON.stringify(topOrder)}`);
+    // When playback hasn't started, chairs wait calmly (idle tone, not warning orange).
+    const idleBridgeState = {
         documents: [{ hash: "ww", name: "Fiddle Bridge - Orchestral Woodwinds r2 (host test)", revision: 2, schema: 2 }],
         sections: [{ key: "woodwinds", label: "Orchestral woodwinds", hash: "ww" }, { key: "brass", label: "Orchestral brass", hash: "" }],
+        assignments: [
+            { port: 0, channel: 1, hash: "ww", verified: false, beacon: "absent", receivedBeacon: [-1, -1], expectedBeacon: [5, 6] }],
+        error: "",
+    };
+    const chairRow = name => manager.locator("article.chair-row").filter({ has: chairPage.getByRole("textbox", { name: `Name for ${name}`, exact: true }) });
+    await chairPage.evaluate(data => window.__dispatchFromCpp({ type: "setBridgeMapState", data }), idleBridgeState);
+    const idleStatus = chairRow("Flute 1").locator(".bridge");
+    assert.equal(await idleStatus.innerText(), "Orchestral woodwinds map · Checks on playback");
+    assert.ok(await idleStatus.evaluate(e => e.classList.contains("idle") && !e.classList.contains("warn")));
+    // Each chair shows its bridge map and live status; others use the universal map.
+    const bridgeState = {
+        ...idleBridgeState,
         assignments: [
             { port: 0, channel: 1, hash: "ww", verified: false, beacon: "matched", receivedBeacon: [5, 6], expectedBeacon: [5, 6], lastWithheld: "", withheldNotes: 0 },
             { port: 0, channel: 3, hash: "ww", verified: false, beacon: "mismatched", receivedBeacon: [3, 4], expectedBeacon: [5, 6],
@@ -1095,74 +1115,94 @@ try {
             { port: 0, channel: 5, hash: "ww", verified: false, beacon: "matched", receivedBeacon: [5, 6], expectedBeacon: [5, 6],
               lastWithheldReason: "outsideRange", withheldNotes: 1, withheldByReason: { outsideRange: 1 } },
             { port: 0, channel: 7, hash: "ww", verified: false, beacon: "absent", receivedBeacon: [-1, -1], expectedBeacon: [5, 6] }],
-        error: "",
     };
     await chairPage.evaluate(data => window.__dispatchFromCpp({ type: "setBridgeMapState", data }), bridgeState);
-    const chairRow = name => manager.locator("article.chair-row").filter({ has: chairPage.getByRole("textbox", { name: `Name for ${name}`, exact: true }) });
-    assert.match(await chairRow("Flute 1").innerText(), /Orchestral woodwinds map · ✓ Dorico has this version/);
+    assert.match(await chairRow("Flute 1").innerText(), /Orchestral woodwinds map · ✓ Verified/);
+    assert.ok(await chairRow("Flute 1").locator(".bridge").evaluate(e => e.classList.contains("ok")));
     const mismatched = chairRow("Flute 3").locator(".bridge");
-    assert.equal(await mismatched.innerText(), "Orchestral woodwinds map · Dorico has a different version · its notes are muted · 2 notes not played");
+    assert.equal(await mismatched.innerText(), "Orchestral woodwinds map · Wrong map version in Dorico · muted · 2 notes not played");
     assert.match(await mismatched.getAttribute("title"), /version ID 3\/4, but Fiddle installed 5\/6/);
     assert.match(await mismatched.getAttribute("title"), /1 stale Offs ignored · 3 early Offs suppressed/);
+    assert.ok(await mismatched.evaluate(e => e.classList.contains("error")));
     assert.match(await chairRow("Flute 5").locator(".bridge").innerText(), /1 note not played \(outside the instrument's range\)/);
+    assert.ok(await chairRow("Flute 5").locator(".bridge").evaluate(e => e.classList.contains("warn")));
     // Others reported, this chair got nothing: its project template lacks it.
-    assert.match(await chairRow("Flute 7").locator(".bridge").innerText(), /Dorico isn't sending to this chair · reapply the playback template in this project/);
-    assert.ok(await mismatched.evaluate(e => e.classList.contains("warn")));
+    assert.match(await chairRow("Flute 7").locator(".bridge").innerText(), /Not receiving from Dorico · reapply template/);
+    assert.ok(await chairRow("Flute 7").locator(".bridge").evaluate(e => e.classList.contains("warn")));
     assert.doesNotMatch(await chairRow("Flute 4").innerText(), /Universal map/, "a chair without a bridge map says nothing");
     // The MIDI column has a fixed width, so a short status doesn't shift it.
     const midiLefts = await manager.locator("article.chair-row .midi").evaluateAll((columns) =>
         [...new Set(columns.map((column) => Math.round(column.getBoundingClientRect().left)))]);
     assert.equal(midiLefts.length, 1, `MIDI columns line up: ${midiLefts.join(", ")}`);
     const bridgeMaps = manager.locator("details.bridges");
+    assert.ok(!(await bridgeMaps.evaluate(e => e.open)), "Bridge maps starts collapsed");
+    await chairPage.evaluate(() => { window.fixtureMessages = []; });
     await bridgeMaps.locator("summary").click();
-    assert.match(await bridgeMaps.innerText(), /Orchestral Woodwinds r2 \(host test\) · revision 2/);
-    assert.match(await bridgeMaps.innerText(), /Set when the playback template is installed/);
-    await bridgeMaps.getByRole("button", { name: "Export Dorico map…", exact: true }).click();
+    await chairPage.waitForFunction(() => window.fixtureMessages.some(m => m.type === "requestBridgeMaps"));
+    assert.equal(await bridgeMaps.getByRole("button", { name: "Refresh live status", exact: true }).count(), 0);
+    assert.match(await bridgeMaps.innerText(), /Orchestral Woodwinds r2 \(host test\)[\s\S]*r2/);
+    assert.match(await bridgeMaps.innerText(), /Assigned when the playback template is installed/);
+    assert.doesNotMatch(await bridgeMaps.innerText(), /wire schema/);
+    await bridgeMaps.getByRole("button", { name: "Export…", exact: true }).click();
     assert.ok(await chairPage.evaluate(() => window.fixtureMessages.some(m => m.type === "exportBridgeMap" && m.payload[0] === "ww")));
-    await bridgeMaps.getByRole("button", { name: "Refresh live status", exact: true }).click();
-    assert.ok(await chairPage.evaluate(() => window.fixtureMessages.some(m => m.type === "requestBridgeMaps")));
-    // A pinned section map older than the built-in one opens the list and offers the repin.
     await bridgeMaps.locator("summary").click();
     assert.ok(!(await bridgeMaps.evaluate(e => e.open)));
-    await chairPage.evaluate(data => window.__dispatchFromCpp({ type: "setBridgeMapState", data }), {
-        ...bridgeState, sections: [{ ...bridgeState.sections[0], updateAvailable: true, builtInName: "Fiddle Bridge - Orchestral Woodwinds r3", builtInRevision: 3 }, bridgeState.sections[1]] });
-    assert.ok(await bridgeMaps.evaluate(e => e.open));
-    assert.match(await bridgeMaps.innerText(), /Fiddle's built-in maps differ for orchestral woodwinds/);
-    await bridgeMaps.getByRole("button", { name: "Use built-in revision 3", exact: true }).click();
-    assert.ok(await chairPage.evaluate(() => window.fixtureMessages.some(m => m.type === "useBuiltInBridgeMaps" && m.payload[0] === "woodwinds")));
+    // A pinned section map older than the built-in one surfaces Update Bridge Maps
+    // in the Dorico card without forcibly expanding the table over the chairs.
     const installTemplate = manager.getByRole("button", { name: "Install Playback Template", exact: true });
     const templateStatus = (status) => chairPage.evaluate((data) =>
         window.__dispatchFromCpp({ type: "setTemplateDirty", data }), status);
     await templateStatus({ known: true, dirty: false, newChairIds: [], changedChairIds: [], removedCount: 0 });
+    await chairPage.evaluate(data => window.__dispatchFromCpp({ type: "setBridgeMapState", data }), {
+        ...bridgeState, sections: [{ ...bridgeState.sections[0], updateAvailable: true, builtInName: "Fiddle Bridge - Orchestral Woodwinds r3", builtInRevision: 3 }, bridgeState.sections[1]] });
+    assert.ok(!(await bridgeMaps.evaluate(e => e.open)), "updates stay compact until expanded");
+    assert.match(await manager.locator(".dorico-card").innerText(), /Newer bridge maps available/);
     assert.ok(await installTemplate.isDisabled());
-    assert.equal(await manager.locator(".template-warning").count(), 0);
+    await manager.getByRole("button", { name: "Update Bridge Maps", exact: true }).click();
+    assert.ok(await chairPage.evaluate(() => window.fixtureMessages.some(m => m.type === "useBuiltInBridgeMaps" && m.payload.length === 0)));
+    await bridgeMaps.locator("summary").click();
+    await bridgeMaps.getByRole("button", { name: "Update to r3", exact: true }).click();
+    assert.ok(await chairPage.evaluate(() => window.fixtureMessages.some(m => m.type === "useBuiltInBridgeMaps" && m.payload[0] === "woodwinds")));
+    await bridgeMaps.locator("summary").click();
+    // Clear updates and check up-to-date card.
+    await chairPage.evaluate(data => window.__dispatchFromCpp({ type: "setBridgeMapState", data }), bridgeState);
+    assert.ok(await installTemplate.isDisabled());
+    assert.match(await manager.locator(".dorico-card").innerText(), /Dorico playback template is up to date/);
     // Chairs added or changed since the install say so in their row, in place
-    // of their bridge-map status, and a banner says the template is out of date.
+    // of their bridge-map status, and the Dorico card enables Install.
     await templateStatus({ known: true, dirty: true, newChairIds: ["chair-3"], changedChairIds: ["chair-0"], removedCount: 2 });
-    assert.equal(await manager.locator(".template-warning strong").innerText(),
-        "The playback template is out of date: 1 new chair, 1 chair changed, 2 chairs removed");
-    assert.match(await manager.locator(".template-warning").innerText(), /Install Playback Template, then reapply/);
-    assert.match(await chairRow("Flute 4").locator(".midi").innerText(), /Not in the installed template yet · reinstall/);
-    assert.match(await chairRow("Flute 1").locator(".midi").innerText(), /Changed since the template was installed · reinstall/);
-    assert.doesNotMatch(await chairRow("Flute 1").locator(".midi").innerText(), /woodwinds map/);
-    // An older project restored exactly, with its own copy of a template Fiddle
-    // installed earlier: an info banner, no reinstall notes, Install still offered.
-    await templateStatus({ known: true, dirty: false, newChairIds: [], changedChairIds: [], removedCount: 0, projectCopy: true });
-    assert.equal(await manager.locator(".template-warning.info").count(), 1);
-    assert.match(await manager.locator(".template-warning strong").innerText(), /its own copy of an older playback template/);
+    assert.equal(await manager.locator(".dorico-card strong").innerText(),
+        "Playback template out of date: 1 new chair, 1 chair changed, 2 chairs removed");
+    assert.match(await manager.locator(".dorico-card").innerText(), /click Install Playback Template, then reopen Dorico/);
     assert.ok(!(await installTemplate.isDisabled()));
+    assert.match(await chairRow("Flute 4").locator(".midi").innerText(), /New chair · reinstall template/);
+    assert.match(await chairRow("Flute 1").locator(".midi").innerText(), /Changed · reinstall template/);
+    assert.doesNotMatch(await chairRow("Flute 1").locator(".midi").innerText(), /woodwinds map/);
+    // Installing is blocked when it would downgrade Dorico's installed bridge maps.
+    await templateStatus({
+        known: true, dirty: true, newChairIds: ["chair-3"], changedChairIds: [], removedCount: 0,
+        downgradedMaps: [{ key: "woodwinds", label: "Orchestral woodwinds", currentRevision: 2, installedRevision: 3 }],
+    });
+    assert.ok(await installTemplate.isDisabled(), "Install is disabled when it would downgrade bridge maps");
+    assert.match(await manager.locator(".dorico-card").innerText(), /Downgrade prevented/);
+    // An older project restored exactly, with its own copy of a template Fiddle
+    // installed earlier: info card, no reinstall notes, Install disabled to prevent downgrade.
+    await templateStatus({ known: true, dirty: false, newChairIds: [], changedChairIds: [], removedCount: 0, projectCopy: true });
+    assert.equal(await manager.locator(".dorico-card.info").count(), 1);
+    assert.match(await manager.locator(".dorico-card strong").innerText(), /saved playback template/);
+    assert.ok(await installTemplate.isDisabled(), "Install is disabled for older project copies");
     assert.match(await chairRow("Flute 1").locator(".midi").innerText(), /woodwinds map/);
     // Without a record of the install, Fiddle says so rather than guessing per chair.
     await templateStatus({ known: false, dirty: true, newChairIds: [], changedChairIds: [], removedCount: 0 });
-    assert.match(await manager.locator(".template-warning strong").innerText(), /no record of the installed playback template/);
+    assert.match(await manager.locator(".dorico-card strong").innerText(), /not recorded yet/);
     assert.match(await chairRow("Flute 1").locator(".midi").innerText(), /woodwinds map/);
     // A changed bridge pin arrives through the same channel as a changed
     // chair. Reinstall becomes available without reopening the panel.
     await templateStatus(true);
     await installTemplate.click();
     assert.equal((await chairPage.evaluate(() => window.fixtureMessages.at(-1))).type, "installChairTemplate");
-    await chairPage.evaluate(() => window.__dispatchFromCpp({ type: "chairTemplateResult", data: "Installed playback template. Restart Dorico and apply the Fiddle playback template." }));
-    assert.match(await manager.innerText(), /Restart Dorico and apply/);
+    await chairPage.evaluate(() => window.__dispatchFromCpp({ type: "chairTemplateResult", data: "Installed playback template. Restart Dorico and reapply the Fiddle playback template." }));
+    assert.match(await manager.innerText(), /Restart Dorico and reapply/);
     const firstName = manager.getByRole("textbox", { name: "Name for Flute 1", exact: true });
     await firstName.fill("New flute");
     await firstName.press("Enter");

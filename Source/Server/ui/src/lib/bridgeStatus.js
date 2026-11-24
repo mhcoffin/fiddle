@@ -25,17 +25,34 @@ export function isPlaying(a) {
     return a.beacon !== "mismatched" && (a.verified || a.beacon === "matched");
 }
 
+/**
+ * Visual severity for a chair's bridge-map status:
+ * - "idle": playback hasn't started yet (calm neutral, NOT a warning)
+ * - "ok": verified and playing cleanly
+ * - "info": playing another known revision Dorico's project has
+ * - "warn": skipped during playback, or playing with some notes not played
+ * - "error": muted due to unknown/mismatched or unverified map
+ */
+export function statusTone(a) {
+    if (a.beacon === "mismatched") return "error";
+    if (a.beacon === "matched" && a.otherRevision) return a.withheldNotes > 0 ? "warn" : "info";
+    if (a.beacon === "matched" || a.verified) return a.withheldNotes > 0 ? "warn" : "ok";
+    if (a.beacon === "absent" && a.othersReported) return "warn";
+    if (a.beacon === "absent") return "idle";
+    return "error";
+}
+
 /** "Orchestral strings map", without doubling a trailing "map". */
 export const mapName = (a) => /\bmap$/i.test(a.label || "") ? a.label : `${a.label} map`;
 
 export function verificationText(a) {
-    if (a.beacon === "mismatched") return "Dorico has a different version · its notes are muted";
-    if (a.beacon === "matched" && a.otherRevision) return `✓ Dorico has ${revisionAge(a)} version (r${a.playingRevision}) · playing it`;
-    if (a.beacon === "matched") return "✓ Dorico has this version";
-    if (a.verified) return "✓ Confirmed from an export";
-    if (a.beacon === "absent" && a.othersReported) return "Dorico isn't sending to this chair · reapply the playback template in this project";
-    if (a.beacon === "absent") return "Play to check the version";
-    return "Not checked · its notes are muted";
+    if (a.beacon === "mismatched") return "Wrong map version in Dorico · muted";
+    if (a.beacon === "matched" && a.otherRevision) return `✓ Playing Dorico's r${a.playingRevision} map`;
+    if (a.beacon === "matched") return "✓ Verified";
+    if (a.verified) return "✓ Verified from export";
+    if (a.beacon === "absent" && a.othersReported) return "Not receiving from Dorico · reapply template";
+    if (a.beacon === "absent") return "Checks on playback";
+    return "Unverified · muted";
 }
 
 /** Why a note wasn't played, by the server's reason key. */
@@ -75,7 +92,7 @@ function explanation(a) {
             + (a.ambiguousRevision
                 ? "and more than one revision Fiddle installed before has that version ID, so Fiddle can't tell which one Dorico has and mutes its notes. "
                 : "and no revision Fiddle installed before matches it, so Dorico is playing an edited or unknown copy of this map and Fiddle mutes its notes. ")
-            + "With Dorico closed, choose Install Playback Template, then reapply the Fiddle template in open projects.";
+            + "With Dorico closed, click Install Playback Template, then reapply the Fiddle template in open projects.";
     if (a.beacon === "matched" && a.otherRevision)
         return `When playback started, Dorico sent the version ID of revision ${a.playingRevision} of this map, `
             + `${revisionAge(a)} one Fiddle installed before and this project has, so Fiddle plays the chair with that revision. `
@@ -91,10 +108,10 @@ function explanation(a) {
             + "so this project's playback template doesn't include it. If you haven't restarted Dorico since installing "
             + "the template, restart it; then reapply the Fiddle playback template in this project.";
     if (a.beacon === "absent")
-        return "When playback starts, Dorico sends this map's version ID (keyswitches 126/127), "
-            + "and Fiddle checks it matches the version it installed. Stopping clears the check.";
-    return "This map sends no version ID, so Fiddle can't check it during playback and mutes its notes. "
-        + "Export the map from Dorico and choose Verify assigned map under Bridge maps.";
+        return "When you press Play in Dorico, Dorico sends this map's version ID (keyswitches 126/127), "
+            + "and Fiddle automatically checks that it matches the version installed. Stopping playback clears the check.";
+    return "This older map doesn't send a version ID during playback, so Fiddle can't verify it automatically and mutes its notes. "
+        + "Update to the built-in bridge map and reinstall the playback template.";
 }
 
 /** Diagnostic counts that aren't withheld notes. */

@@ -4492,7 +4492,24 @@ void testBridgeSectionsFromChairs() {
   // Nothing left to update records nothing.
   const auto updated = f.mixer.projectSettings().bridgeMapsJson;
   REQUIRE(bridges.useBuiltInSections() && f.mixer.projectSettings().bridgeMapsJson == updated);
+  REQUIRE(bridges.assignedSectionRevisions().at("strings") == 6);
+  REQUIRE(bridges.plannedSectionRevision("strings") == 6);
+  REQUIRE(bridges.revisionForHash(project.sections.at("strings")) == 6);
+  bridges.setArchive(std::make_shared<fiddle::BridgeRevisionArchive>(), {{"archived-hash", 7}});
+  REQUIRE(bridges.revisionForHash("archived-hash") == 7);
+  // An older built-in map must not be advertised as an update or downgrade a newer pin.
+  bridges.setBuiltIns([&](const fiddle::BridgeSectionInfo &info) {
+    if (std::string(info.key) == "strings") return r3->sourceXml;
+    return load(info);
+  });
+  status = bridges.status();
+  REQUIRE(!bool(section("strings")["updateAvailable"]) && bool(section("strings")["builtInOlder"]));
+  REQUIRE(bridges.useBuiltInSections() && f.mixer.projectSettings().bridgeMapsJson == updated);
   REQUIRE(f.undo.undo() && f.mixer.projectSettings().bridgeMapsJson == beforeUpdate);
+  // Sections pinned in the project but without any assigned chair channel are omitted.
+  REQUIRE(bridges.applyChairSections({{1, "instrument.strings.violin"}}, load));
+  const auto stringsOnly = bridges.assignedSectionRevisions();
+  REQUIRE(stringsOnly.count("strings") == 1 && !stringsOnly.count("woodwinds") && !stringsOnly.count("brass"));
 }
 
 void testProjectSettingsAndAtomicMixerUndo() {

@@ -596,11 +596,62 @@ void testPlaybackTemplateRecord() {
   // pinned to its port (0-based) and channel (1-based).
   const std::vector<PlaybackTemplateRecord::Chair> chairs{
       {"vn", "instrument.strings.violin", "Violin 1", "strings", false, 1, 0, 17},
-      {"fl", "instrument.wind.flutes.flute", "Flute 1", "woodwinds", true, 1, 1, 3}};
+      {"fl", "instrument.wind.flutes.flute", "Flute | 1", "woodwinds", true, 1, 1, 3}};
   const auto lines = PlaybackTemplateRecord::linesFor(
-      chairs, "{\"assignments\":[{\"port\":1,\"channel\":2,\"map\":\"strings-r5\"}]}");
+      chairs, "{\"assignments\":[{\"port\":1,\"channel\":2,\"map\":\"strings-r5\"},{\"port\":0,\"channel\":4,\"map\":\"ww-r4\"}]}");
   CHECK(lines.at("vn") == "instrument.strings.violin|Violin 1|strings|T|1|0|17|strings-r5");
-  CHECK(lines.at("fl") == "instrument.wind.flutes.flute|Flute 1|woodwinds|S|1|1|3|");
+  CHECK(lines.at("fl") == "instrument.wind.flutes.flute|Flute | 1|woodwinds|S|1|1|3|ww-r4");
+
+  // Section revisions survive save/load, and legacy records without them fall
+  // back to resolving chair lines (even when a chair name contains '|').
+  PlaybackTemplateRecord revRecord;
+  revRecord.recordInstall(lines, {{"strings", 6}, {"brass", 4}});
+  const auto revFile = juce::File::createTempFile(".json");
+  CHECK(revRecord.save(revFile));
+  const auto loadedRev = PlaybackTemplateRecord::load(revFile);
+  revFile.deleteFile();
+  CHECK(loadedRev.sectionRevisions.at("strings") == 6 && loadedRev.sectionRevisions.at("brass") == 4);
+  const auto resolved = loadedRev.installedSectionRevisions(
+      [](const juce::String &entityId, const juce::String &mapHash) -> std::pair<juce::String, int> {
+        if (entityId == "instrument.wind.flutes.flute" && mapHash == "ww-r4") return {"woodwinds", 4};
+        if (entityId == "instrument.strings.violin" && mapHash == "strings-r5") return {"strings", 5};
+        return {{}, 0};
+      });
+  CHECK(resolved.at("strings") == 6); // higher recorded revision wins
+  CHECK(resolved.at("brass") == 4);
+  CHECK(resolved.at("woodwinds") == 4); // inferred from legacy chair line
+
+  // Status::downgradedMaps serializes for Chair Manager's downgrade guard.
+  PlaybackTemplateRecord::Status downgradeStatus;
+  downgradeStatus.downgradedMaps.push_back({"woodwinds", "Orchestral woodwinds", 3, 4});
+  const auto dgJson = downgradeStatus.toJson();
+  CHECK(dgJson["downgradedMaps"].size() == 1);
+  CHECK(dgJson["downgradedMaps"][0]["key"].toString() == "woodwinds");
+  CHECK(int(dgJson["downgradedMaps"][0]["currentRevision"]) == 3);
+  CHECK(int(dgJson["downgradedMaps"][0]["installedRevision"]) == 4);
+
+  // findDowngradedMaps compares only planned (active) sections and flags strictly older ones.
+  const PlaybackTemplateRecord::SectionRevisions installed{
+      {"strings", 6}, {"woodwinds", 4}, {"brass", 4}, {"fretted", 2}, {"unknown", 0}};
+  const PlaybackTemplateRecord::SectionRevisions planned{
+      {"strings", 5},   // strictly older -> reported
+      {"woodwinds", 4}, // equal -> ok
+      {"brass", 5},     // newer -> ok
+      {"pitched-percussion", 3}, // not installed -> ok
+      {"unknown", 1},   // installed rev 0 -> ok
+      {"zero-planned", 0}, // planned rev 0 -> ok
+  };
+  // Note: "fretted" is installed at r2, absent from planned (no chairs) -> not reported.
+  const auto downgrades = PlaybackTemplateRecord::findDowngradedMaps(
+      installed, planned, {{"strings", "Orchestral strings"}});
+  CHECK(downgrades.size() == 1);
+  CHECK(downgrades[0].key == "strings");
+  CHECK(downgrades[0].label == "Orchestral strings");
+  CHECK(downgrades[0].currentRevision == 5);
+  CHECK(downgrades[0].installedRevision == 6);
+  // Missing label falls back to section key.
+  const auto unlabeled = PlaybackTemplateRecord::findDowngradedMaps(installed, {{"strings", 4}});
+  CHECK(unlabeled.size() == 1 && unlabeled[0].label == "strings");
 }
 
 void tests() {

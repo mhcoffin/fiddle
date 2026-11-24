@@ -88,6 +88,9 @@ public:
       if (builtIn == builtIns_.end() || pin == after.sections.end()) continue;
       const auto old = pin->second, now = builtIn->second->contentHash;
       if (old == now) continue;
+      if (const auto doc = after.documents.find(old);
+          doc != after.documents.end() && builtIn->second->revision < doc->second->revision)
+        continue;
       after.documents[now] = builtIn->second;
       pin->second = now;
       for (auto &[endpoint, hash] : after.assignments)
@@ -256,16 +259,23 @@ public:
       auto *s = new juce::DynamicObject(); s->setProperty("key", info.key); s->setProperty("label", info.label);
       const auto pin = project_.sections.find(info.key);
       s->setProperty("hash", pin == project_.sections.end() ? juce::String{} : pin->second);
+      int pinnedRevision = 0;
+      if (pin != project_.sections.end()) {
+        if (const auto doc = project_.documents.find(pin->second); doc != project_.documents.end()) {
+          pinnedRevision = doc->second->revision;
+          s->setProperty("pinsPlayback", doc->second->compiled->pinnedPlayback);
+        }
+      }
       if (const auto builtIn = builtIns_.find(info.key); builtIn != builtIns_.end()) {
         s->setProperty("builtInName", builtIn->second->name);
         s->setProperty("builtInRevision", builtIn->second->revision);
         s->setProperty("builtInSchema", builtIn->second->schema);
         s->setProperty("builtInPinsPlayback", builtIn->second->compiled->pinnedPlayback);
-        s->setProperty("updateAvailable", pin != project_.sections.end() && pin->second != builtIn->second->contentHash);
+        const bool differs = pin != project_.sections.end() && pin->second != builtIn->second->contentHash;
+        const bool builtInOlder = differs && pinnedRevision > 0 && builtIn->second->revision < pinnedRevision;
+        s->setProperty("updateAvailable", differs && !builtInOlder);
+        s->setProperty("builtInOlder", builtInOlder);
       }
-      if (pin != project_.sections.end())
-        if (const auto doc = project_.documents.find(pin->second); doc != project_.documents.end())
-          s->setProperty("pinsPlayback", doc->second->compiled->pinnedPlayback);
       sections.add(juce::var(s));
     }
     o->setProperty("documents", docs); o->setProperty("assignments", assignments);
@@ -276,10 +286,47 @@ public:
   void reportError(const juce::String &error) { error_ = error; }
   /// The revisions installed in Dorico's library, for decoding a project's
   /// older copy (passed on to the tracker) and for refusing a revision whose
-  /// beacon would clash.
-  void setArchive(std::shared_ptr<const BridgeRevisionArchive> archive) {
+  /// beacon would clash. hashRevisions maps contentHash -> revision so
+  /// PlaybackTemplateRecord can inspect older records that stored only hashes.
+  void setArchive(std::shared_ptr<const BridgeRevisionArchive> archive,
+                  std::map<juce::String, int> hashRevisions = {}) {
     archive_ = archive;
+    archiveRevisions_ = std::move(hashRevisions);
     tracker_.setBridgeArchive(std::move(archive));
+  }
+  /// Revision of each pinned section that is actually assigned to at least one
+  /// chair channel (sections with no chairs aren't written to Dorico's template).
+  std::map<juce::String, int> assignedSectionRevisions() const {
+    std::set<juce::String> usedHashes;
+    for (const auto &[ep, hash] : project_.assignments) usedHashes.insert(hash);
+    std::map<juce::String, int> result;
+    for (const auto &[key, hash] : project_.sections) {
+      if (!usedHashes.count(hash)) continue;
+      if (const auto doc = project_.documents.find(hash); doc != project_.documents.end())
+        result[key] = doc->second->revision;
+    }
+    return result;
+  }
+  /// Revision applyChairSections() would install for a section (its current
+  /// pin, or the app's built-in map when unpinned).
+  int plannedSectionRevision(const juce::String &key) const {
+    if (const auto pin = project_.sections.find(key); pin != project_.sections.end())
+      if (const auto doc = project_.documents.find(pin->second); doc != project_.documents.end())
+        return doc->second->revision;
+    if (const auto builtIn = builtIns_.find(key); builtIn != builtIns_.end())
+      return builtIn->second->revision;
+    return 0;
+  }
+  /// Revision for a known bridge-map content hash (from this project, the
+  /// app's built-ins, or Dorico's installed library archive).
+  int revisionForHash(const juce::String &hash) const {
+    if (const auto doc = project_.documents.find(hash); doc != project_.documents.end())
+      return doc->second->revision;
+    for (const auto &[key, doc] : builtIns_)
+      if (doc->contentHash == hash) return doc->revision;
+    if (const auto archived = archiveRevisions_.find(hash); archived != archiveRevisions_.end())
+      return archived->second;
+    return 0;
   }
 private:
   bool canChange() {
@@ -299,6 +346,7 @@ private:
   std::function<void()> changed_; std::function<bool()> busy_;
   BridgeMapProject project_;
   std::shared_ptr<const BridgeRevisionArchive> archive_;
+  std::map<juce::String, int> archiveRevisions_;
   std::map<juce::String, std::shared_ptr<const BridgeMapDocument>> builtIns_;
   std::set<BridgeMapProject::Endpoint> verified_;
   juce::String error_;

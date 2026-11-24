@@ -11,9 +11,9 @@ template, and pins the section revisions with the project's branch/version. Ever
 other chair keeps the universal Fiddle map. Users do not assign ports, channels
 or maps. A branch keeps the revisions it pinned even when the app ships newer
 built-ins; editing a map is future editor work.
-**Chairs** shows each chair's bridge map and live status, and a **Bridge maps** list of the section maps with Dorico export. When
-a section's pinned map differs from the app's built-in one, the list opens and
-shows both, offering **Use built-in revision N** (or **Use all built-in maps**):
+**Chairs** shows a unified **Dorico playback template** card at the top of the panel (with a collapsible **Bridge maps** drawer tucked into its footer) and each chair's bridge map and live status in its row. When
+a section's pinned map is older than the app's built-in one, the card offers
+**Update Bridge Maps** (and the expanded drawer offers per-section **Update to rN** and **Export…**):
 one undoable change that repins the section and moves every channel that used
 the old map. Then reinstall the playback template with Dorico closed and
 reapply it in open projects. Until then a project that still has the old
@@ -24,32 +24,36 @@ Catalog window was removed on 2026-10-19.
 
 Chair Manager words the status for musicians: the beacon is the map's
 "version ID", and withheld notes are "not played". A chair's line reads, for
-example, "Orchestral strings map · ✓ Dorico has this version · 2 notes not
-played (outside the instrument's range)". The other states are "Play to check
-the version" (no beacon yet), "Dorico isn't sending to this chair · reapply
-the playback template in this project" (no beacon while other chairs have
-reported: Dorico sends every channel in its template an Init at playback start,
-used or not, so a silent one isn't in the project's template), "✓ Confirmed from an export" (attested), "✓ Dorico
-has an older version (rN) · playing it" (or newer: the project has another
-revision Fiddle installed before, which decodes the channel), "Dorico
-has a different version · its notes are muted" (a beacon matching no installed
-revision, or several) and "Not
-checked · its notes are muted" (a schema-1 map without attestation). Its
-tooltip explains the check, gives the received and expected beacon and the
-fix, counts notes not played by reason, and lists the other diagnostics.
+example, "Orchestral strings map · ✓ Verified · 2 notes not
+played (outside the instrument's range)". The other states are "Checks on
+playback" (calm neutral tone before playback starts), "Not receiving from
+Dorico · reapply template" (amber warning when other chairs reported during
+playback: Dorico sends every channel in its template an Init at playback start,
+used or not, so a silent one isn't in the project's template), "✓ Verified from
+export" (attested), "✓ Playing Dorico's rN map" (info tone: the project has
+another revision Fiddle installed before, which decodes the channel), "Wrong
+map version in Dorico · muted" (error tone: a beacon matching no installed
+revision, or several) and "Unverified · muted" (a schema-1 map without
+attestation). Its tooltip explains the check, gives the received and expected
+beacon and the fix, counts notes not played by reason, and lists the other
+diagnostics.
 
-Chair Manager also says when Dorico's playback template is out of date.
-Installing records what was installed, one line per chair (identity, MIDI
-destination and pinned map), in `installed-playback-template.json` in Fiddle's
+Chair Manager also tracks whether Dorico's global playback template matches the
+current chairs and prevents accidental downgrades. Installing records what was
+installed, one line per chair (identity, MIDI destination and pinned map) plus
+installed section revisions, in `installed-playback-template.json` in Fiddle's
 app data folder. Dorico's template is global, so the record is too: checking
-out another version compares against it. A banner counts new, changed and
-removed chairs, and a new or changed chair's row says "reinstall" in place of
-its bridge-map status. Chairs on the universal map show no status. Until the
-first install after this change, Fiddle has no record and says so in the
-banner. See `PlaybackTemplateRecord.h`.
+out another version compares against it. **Install Playback Template** stays
+disabled when the template is already up to date, when an older project uses
+its own saved copy of a previously installed template, or when installing would
+downgrade Dorico's installed bridge-map revisions (prompting **Update Bridge
+Maps** first). New or changed chairs note "reinstall template" in place of
+their bridge-map status, and chairs on the universal map show no status. Until
+the first install after this change, Fiddle has no record and says so in the
+card. See `PlaybackTemplateRecord.h`.
 
 Keeping Dorico in step takes three things: install the template when Fiddle's
-chairs change (the banner), restart Dorico so it loads new or changed maps from
+chairs change (the status card), restart Dorico so it loads new or changed maps from
 its library additions, and reapply the Fiddle template in each existing project,
 which keeps the template it was given. Fiddle can't see the last two directly;
 a skipped chair or a different version ID after playback starts shows them.

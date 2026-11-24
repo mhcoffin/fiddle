@@ -3,7 +3,9 @@
 #include <juce_core/juce_core.h>
 
 #include <algorithm>
+#include <functional>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace fiddle {
@@ -16,9 +18,14 @@ namespace fiddle {
 /// template reinstalled.
 struct PlaybackTemplateRecord {
   using Lines = std::map<juce::String, juce::String>; // chair ID -> line
+  using SectionRevisions = std::map<juce::String, int>; // section key -> installed revision
 
   bool known = false; // false until an install has been recorded
   Lines chairs;
+  /// Bridge-map revision installed per section (recorded since 2026-11-23),
+  /// so Chair Manager can block installing when this project pins an older
+  /// revision than Dorico's global template already has.
+  SectionRevisions sectionRevisions;
   /// Fingerprints of every template installed before this one (recorded
   /// since 2026-11-20), so a project's template counts as its own copy only
   /// when Fiddle really installed it.
@@ -38,7 +45,7 @@ struct PlaybackTemplateRecord {
   }
 
   /// Record a new install, keeping the template it replaces in the history.
-  void recordInstall(const Lines &lines) {
+  void recordInstall(const Lines &lines, const SectionRevisions &revisions = {}) {
     if (known && chairs != lines) {
       const auto previous = fingerprint(chairs);
       history.erase(std::remove(history.begin(), history.end(), previous), history.end());
@@ -46,7 +53,33 @@ struct PlaybackTemplateRecord {
       if (int(history.size()) > kHistoryLimit) history.erase(history.begin());
     }
     chairs = lines;
+    sectionRevisions = revisions;
     known = true;
+  }
+
+  /// Installed bridge-map revision per section. Uses sectionRevisions when
+  /// recorded, and also resolves chair lines (entityId + mapHash) for records
+  /// saved before sectionRevisions existed.
+  SectionRevisions installedSectionRevisions(
+      const std::function<std::pair<juce::String, int>(const juce::String &entityId,
+                                                       const juce::String &mapHash)> &resolveChair = {}) const {
+    SectionRevisions result = sectionRevisions;
+    if (!resolveChair) return result;
+    for (const auto &[id, line] : chairs) {
+      int pipes = 0;
+      for (auto c : line)
+        if (c == '|') ++pipes;
+      if (pipes < 7) continue;
+      const auto entityId = line.upToFirstOccurrenceOf("|", false, false);
+      const auto mapHash = line.fromLastOccurrenceOf("|", false, false);
+      if (mapHash.isEmpty()) continue;
+      const auto [sectionKey, revision] = resolveChair(entityId, mapHash);
+      if (sectionKey.isNotEmpty() && revision > 0) {
+        auto &slot = result[sectionKey];
+        if (revision > slot) slot = revision;
+      }
+    }
+    return result;
   }
 
   /// A chair as the template writes it.
@@ -77,6 +110,30 @@ struct PlaybackTemplateRecord {
     return lines;
   }
 
+  struct SectionDowngrade {
+    juce::String key, label;
+    int currentRevision = 0, installedRevision = 0;
+  };
+
+  /// Compare planned section revisions (only sections used by current chairs)
+  /// against Dorico's installed section revisions. Any section where planned
+  /// is strictly older than installed would downgrade Dorico's global template.
+  static std::vector<SectionDowngrade> findDowngradedMaps(
+      const SectionRevisions &installed, const SectionRevisions &planned,
+      const std::map<juce::String, juce::String> &labels = {}) {
+    std::vector<SectionDowngrade> result;
+    for (const auto &[key, plannedRev] : planned) {
+      if (plannedRev <= 0) continue;
+      const auto it = installed.find(key);
+      if (it == installed.end() || it->second <= 0) continue;
+      if (plannedRev < it->second) {
+        const auto labelIt = labels.find(key);
+        result.push_back({key, labelIt != labels.end() ? labelIt->second : key, plannedRev, it->second});
+      }
+    }
+    return result;
+  }
+
   struct Status {
     bool known = false;
     bool dirty = true;
@@ -86,18 +143,30 @@ struct PlaybackTemplateRecord {
     /// project was saved with exactly these chairs, so it has its own
     /// matching copy and needs no reinstall (dirty is false).
     bool projectCopy = false;
+    /// Sections where installing now would write an older bridge-map revision
+    /// than Dorico's global template already has.
+    std::vector<SectionDowngrade> downgradedMaps;
 
     juce::var toJson() const {
       auto *o = new juce::DynamicObject();
       o->setProperty("known", known);
       o->setProperty("dirty", dirty);
-      juce::Array<juce::var> addedIds, changedIds;
+      juce::Array<juce::var> addedIds, changedIds, downgrades;
       for (const auto &id : added) addedIds.add(id);
       for (const auto &id : changed) changedIds.add(id);
+      for (const auto &item : downgradedMaps) {
+        auto *d = new juce::DynamicObject();
+        d->setProperty("key", item.key);
+        d->setProperty("label", item.label);
+        d->setProperty("currentRevision", item.currentRevision);
+        d->setProperty("installedRevision", item.installedRevision);
+        downgrades.add(juce::var(d));
+      }
       o->setProperty("newChairIds", addedIds);
       o->setProperty("changedChairIds", changedIds);
       o->setProperty("removedCount", removed);
       o->setProperty("projectCopy", projectCopy);
+      o->setProperty("downgradedMaps", downgrades);
       return juce::var(o);
     }
   };
@@ -137,6 +206,11 @@ struct PlaybackTemplateRecord {
     auto *o = new juce::DynamicObject();
     o->setProperty("schema", 1);
     o->setProperty("chairs", juce::var(lines));
+    if (!sectionRevisions.empty()) {
+      auto *revs = new juce::DynamicObject();
+      for (const auto &[section, revision] : sectionRevisions) revs->setProperty(section, revision);
+      o->setProperty("sectionRevisions", juce::var(revs));
+    }
     juce::Array<juce::var> earlier;
     for (const auto &fingerprint : history) earlier.add(fingerprint);
     o->setProperty("history", earlier);
@@ -151,6 +225,10 @@ struct PlaybackTemplateRecord {
         record.chairs[property.name.toString()] = property.value.toString();
       record.known = true;
     }
+    if (auto *revs = json["sectionRevisions"].getDynamicObject())
+      for (const auto &property : revs->getProperties())
+        if (const int rev = int(property.value); rev > 0)
+          record.sectionRevisions[property.name.toString()] = rev;
     if (const auto *earlier = json["history"].getArray())
       for (const auto &fingerprint : *earlier) record.history.push_back(fingerprint.toString());
     return record;

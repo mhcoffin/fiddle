@@ -13,15 +13,18 @@ void MainComponent::refreshBridgeArchive() {
   // Every revision Fiddle installed is still in Dorico's library: installs
   // never delete them, and they're the maps a project can hold.
   auto archive = std::make_shared<BridgeRevisionArchive>();
+  std::map<juce::String, int> hashRevisions;
   const auto library = DoricoConfigGenerator().getDoricoBasePath().getChildFile("DefaultLibraryAdditions");
   for (const auto &file : library.findChildFiles(juce::File::findFiles, false, "Fiddle-Bridge-*.doricolib")) {
     // The files don't record a musical range; every built-in map uses the
     // default 21..114 (a custom range isn't offered in the UI).
     juce::String error;
-    if (const auto doc = BridgeMapDocument::compile(file.loadFileAsString(), error))
+    if (const auto doc = BridgeMapDocument::compile(file.loadFileAsString(), error)) {
       archive->add(doc->compiled);
+      hashRevisions[doc->contentHash] = doc->revision;
+    }
   }
-  bridgeMapCommands_->setArchive(archive);
+  bridgeMapCommands_->setArchive(archive, std::move(hashRevisions));
 }
 
 void MainComponent::setupBridgeMapHandlers() {
