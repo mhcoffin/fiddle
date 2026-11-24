@@ -32,6 +32,7 @@ public:
   juce::String getDescription() const override {
     return "Add " + snapshot_.description.name + " to Master";
   }
+  const juce::String &slotId() const noexcept { return snapshot_.slotId; }
 
 private:
   MixerModel &mixer_;

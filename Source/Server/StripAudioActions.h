@@ -38,6 +38,7 @@ public:
     return "Add " + snapshot_.description.name + " to strip";
   }
   bool succeeded() const override { return success_; }
+  const juce::String &slotId() const noexcept { return snapshot_.slotId; }
 
 private:
   MixerModel &mixer_;

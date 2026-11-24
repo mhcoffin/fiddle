@@ -8,6 +8,7 @@
 
 #include "DoricoInstrumentBrowser.h"
 #include "LibraryRoutingRepository.h"
+#include "ProjectSettings.h"
 
 #include <functional>
 #include <optional>
@@ -153,5 +154,34 @@ struct LibraryEdit {
 LibraryEdit mergeLibraryEdit(const std::optional<LibraryCatalogSnapshot> &existing,
                              const juce::var &params, const LibraryEditChecks &checks,
                              const std::function<std::string()> &newId);
+
+struct ProjectSettingsEdit {
+  bool ok = false;
+  juce::String error;
+  ProjectSettings target;
+  bool changed = false;
+};
+
+/// Serialize ProjectSettings to the JSON shape returned by fiddle_get_project_settings.
+juce::var projectSettingsToJson(const ProjectSettings &settings);
+
+/// Merge a partial settings.update request into current ProjectSettings,
+/// validating ranges and rejecting unknown keys or empty updates.
+ProjectSettingsEdit mergeProjectSettings(const ProjectSettings &current,
+                                         const juce::var &params);
+
+enum class InsertTargetKind { layer, bus, master };
+enum class InsertPosition { pre, post };
+
+struct InsertTarget {
+  InsertTargetKind kind = InsertTargetKind::master;
+  juce::String targetId;
+  std::optional<InsertPosition> position;
+};
+
+/// Parse and validate targetType / targetId / position for insert tools.
+std::optional<InsertTarget> parseInsertTarget(const juce::var &params,
+                                              bool allowPosition,
+                                              juce::String &error);
 
 } // namespace fiddle::agent

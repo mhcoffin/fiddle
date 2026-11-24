@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import * as z from 'zod/v4';
 
+import { registerConfigTools } from './config-tools.js';
 import { registerPresetTools } from './preset-tools.js';
 import { registerSetupTools } from './setup-tools.js';
 import { callFiddleTool, localTool } from './tool-results.js';
@@ -233,6 +234,7 @@ function createServer(era: 'legacy' | 'modern'): McpServer {
   }, async ({ history }) => callFiddleTool('history.redo', history ? { history } : {}));
 
   registerSetupTools(server);
+  registerConfigTools(server);
   registerPresetTools(server, era);
 
   return server;

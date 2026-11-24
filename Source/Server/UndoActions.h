@@ -648,6 +648,41 @@ public:
     return action;
   }
 
+  /// Reset (optional) and/or apply multiple parameter updates in one Undo step.
+  /// Returns nullptr and sets errorOut when the script or any parameter/value is invalid.
+  static std::unique_ptr<SetLuaParamsAction> many(MixerModel &mixer, const juce::String &stripId,
+                                                  int pluginIndex, bool resetFirst,
+                                                  const Values &updates,
+                                                  juce::String *errorOut = nullptr) {
+    auto action = std::unique_ptr<SetLuaParamsAction>(new SetLuaParamsAction(mixer, stripId, pluginIndex));
+    if (!action->plugin_) {
+      if (errorOut) *errorOut = "Lua script not found or not loaded";
+      return nullptr;
+    }
+    if (resetFirst)
+      action->after_.clear();
+    for (const auto &[name, value] : updates) {
+      const auto *param = action->plugin_->findParam(name);
+      if (!param) {
+        if (errorOut) *errorOut = "Unknown Lua parameter: " + juce::String::fromUTF8(name.c_str());
+        return nullptr;
+      }
+      const auto valid = validLuaParamValue(*param, value);
+      if (!valid) {
+        if (errorOut)
+          *errorOut = "Invalid value for Lua parameter '" + juce::String::fromUTF8(name.c_str()) +
+                      "' (expected " + juce::String::fromUTF8(param->type.c_str()) + ")";
+        return nullptr;
+      }
+      if (*valid == param->defaultValue)
+        action->after_.erase(name);
+      else
+        action->after_[name] = *valid;
+    }
+    action->description_ = action->plugin_->meta().name + ": update parameters";
+    return action;
+  }
+
   void execute() override { apply(after_); }
   void undo() override { apply(before_); }
   bool succeeded() const override { return success_; }

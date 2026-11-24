@@ -372,6 +372,99 @@ void testBridgeCheck() {
   CHECK(agent::bridgeNeedsAttention("unchecked", 0));
 }
 
+void testProjectSettings() {
+  ProjectSettings base;
+  base.lockedChairIds.insert("chair-1");
+  const auto json = agent::projectSettingsToJson(base);
+  CHECK(int(json["playbackDelayMs"]) == 1000);
+  CHECK(int(json["doricoDurationPercents"]["staccato"]) == 50);
+  CHECK(int(json["doricoSwitchLeadTicks"]) == 10);
+  CHECK(double(json["doricoDynamics"]["primaryBeatStress"]) == 0.25);
+  CHECK(double(json["doricoDynamics"]["unpitchedPrimaryBeatStress"]) == 0.35);
+  CHECK(json["lockedChairIds"].getArray() != nullptr &&
+        json["lockedChairIds"].getArray()->size() == 1);
+
+  // Partial update preserves unspecified fields and rounds stress/accent to hundredths.
+  auto edit = agent::mergeProjectSettings(base, object({
+      {"playbackDelayMs", 750},
+      {"doricoDurationPercents", object({{"staccato", 60}})},
+      {"doricoSwitchLeadTicks", 25},
+      {"doricoDynamics", object({{"lowerPower", 2.0}, {"primaryBeatStress", 0.336},
+                                 {"unpitchedBeatStress", 0.2}})}
+  }));
+  CHECK(edit.ok && edit.changed);
+  CHECK(edit.target.playbackDelayMs == 750);
+  CHECK(edit.target.doricoDurationPercents[static_cast<size_t>(DurationCategory::Staccato)] == 60);
+  CHECK(edit.target.doricoDurationPercents[static_cast<size_t>(DurationCategory::Note)] == 90);
+  CHECK(edit.target.doricoSwitchLeadTicks == 25);
+  CHECK(edit.target.doricoDynamics.lowerPower == 2.0);
+  CHECK(edit.target.doricoDynamics.upperPower == 2.5);
+  CHECK(edit.target.doricoDynamics.primaryBeatStress == 0.34);
+  CHECK(edit.target.doricoDynamics.unpitchedBeatStress == 0.2);
+  CHECK(edit.target.lockedChairIds.count("chair-1") == 1);
+
+  // No-op when values already match.
+  auto noop = agent::mergeProjectSettings(base, object({{"playbackDelayMs", 1000}}));
+  CHECK(noop.ok && !noop.changed);
+
+  // Rejections: empty update, unknown key, out-of-range, minLevel >= maxLevel.
+  CHECK(!agent::mergeProjectSettings(base, object({})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"unknownKey", 1}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"playbackDelayMs", 6000}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDurationPercents", object({{"staccato", 0}})}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDurationPercents", object({{"bogus", 50}})}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDynamics", object({{"minLevel", 0}, {"maxLevel", 0}})}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDynamics", object({{"minLevel", 1}})}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDynamics", object({{"maxLevel", -1}})}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDynamics", object({{"midpoint", 1.5}})}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDynamics", object({{"accent", -0.5}})}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDynamics", object({{"ghost", 6.5}})}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDynamics", object({{"primaryBeatStress", 6.5}})}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDynamics", object({{"beatStress", -6.5}})}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDynamics", object({{"unpitchedPrimaryBeatStress", 7.0}})}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDynamics", object({{"unpitchedBeatStress", -7.0}})}})).ok);
+  CHECK(!agent::mergeProjectSettings(base, object({{"doricoDynamics", object({{"bogus", 1.0}})}})).ok);
+
+  // Boundary values survive ProjectSettings serialize/deserialize round-trip.
+  auto boundary = agent::mergeProjectSettings(base, object({
+      {"doricoDynamics", object({
+          {"minLevel", -12}, {"maxLevel", 12},
+          {"accent", 6.0}, {"marcato", 0.0}, {"tenuto", 6.0}, {"ghost", 6.0},
+          {"primaryBeatStress", -6.0}, {"beatStress", 6.0},
+          {"unpitchedPrimaryBeatStress", 6.0}, {"unpitchedBeatStress", -6.0},
+      })},
+  }));
+  CHECK(boundary.ok);
+  const auto restored = ProjectSettings::deserialize(boundary.target.serialize());
+  CHECK(restored == boundary.target);
+}
+
+void testInsertTarget() {
+  juce::String err;
+  auto layer = agent::parseInsertTarget(
+      object({{"targetType", "layer"}, {"targetId", "strip-1"}, {"position", "post"}}), true, err);
+  CHECK(layer.has_value() && layer->kind == agent::InsertTargetKind::layer &&
+        layer->targetId == "strip-1" && layer->position == agent::InsertPosition::post);
+
+  auto bus = agent::parseInsertTarget(
+      object({{"targetType", "bus"}, {"targetId", "bus-1"}}), true, err);
+  CHECK(bus.has_value() && bus->kind == agent::InsertTargetKind::bus &&
+        bus->targetId == "bus-1" && !bus->position.has_value());
+
+  auto master = agent::parseInsertTarget(
+      object({{"targetType", "master"}}), true, err);
+  CHECK(master.has_value() && master->kind == agent::InsertTargetKind::master &&
+        master->targetId.isEmpty() && !master->position.has_value());
+
+  // Error cases
+  CHECK(!agent::parseInsertTarget(object({{"targetType", "bogus"}}), true, err).has_value());
+  CHECK(!agent::parseInsertTarget(object({{"targetType", "layer"}}), true, err).has_value());
+  CHECK(!agent::parseInsertTarget(object({{"targetType", "master"}, {"targetId", "m"}}), true, err).has_value());
+  CHECK(!agent::parseInsertTarget(object({{"targetType", "master"}, {"position", "pre"}}), true, err).has_value());
+  CHECK(!agent::parseInsertTarget(object({{"targetType", "layer"}, {"targetId", "s"}, {"position", "mid"}}), true, err).has_value());
+  CHECK(!agent::parseInsertTarget(object({{"targetType", "layer"}, {"targetId", "s"}, {"position", "pre"}}), false, err).has_value());
+}
+
 } // namespace
 
 int main() {
@@ -384,6 +477,8 @@ int main() {
   testCreateLibrary();
   testUpdateLibrary();
   testPercussion();
+  testProjectSettings();
+  testInsertTarget();
   std::cout << passed << " passed, " << failed << " failed" << std::endl;
   return failed == 0 ? 0 : 1;
 }

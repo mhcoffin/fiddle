@@ -239,6 +239,227 @@ test('MCP adapter advertises tools and calls the Fiddle bridge', async () => {
       assert.equal(result.isError, true, JSON.stringify(args));
       assert.equal(requests.length, before);
     }
+
+    // Config tools: annotations, wire mapping and schema validation.
+    for (const name of ['fiddle_list_lua_scripts', 'fiddle_get_project_settings']) {
+      assert.equal(tool(name)?.annotations?.readOnlyHint, true, name);
+      assert.equal(tool(name)?.annotations?.idempotentHint, true, name);
+    }
+    for (const name of ['fiddle_add_lua_script', 'fiddle_create_group_bus',
+      'fiddle_add_chair_send', 'fiddle_add_insert']) {
+      const annotations = tool(name)?.annotations;
+      assert.equal(annotations?.readOnlyHint, false, name);
+      assert.equal(annotations?.destructiveHint, false, name);
+      assert.equal(annotations?.idempotentHint, false, name);
+    }
+    for (const name of ['fiddle_set_lua_script', 'fiddle_reload_lua_script',
+      'fiddle_update_project_settings', 'fiddle_configure_layer',
+      'fiddle_set_library_active', 'fiddle_update_group_bus',
+      'fiddle_set_chair_output', 'fiddle_update_chair_send', 'fiddle_update_insert']) {
+      const annotations = tool(name)?.annotations;
+      assert.equal(annotations?.readOnlyHint, false, name);
+      assert.equal(annotations?.destructiveHint, false, name);
+      assert.equal(annotations?.idempotentHint, true, name);
+    }
+    for (const name of ['fiddle_remove_lua_script', 'fiddle_delete_group_bus',
+      'fiddle_remove_chair_send', 'fiddle_remove_insert']) {
+      assert.equal(tool(name)?.annotations?.readOnlyHint, false, name);
+      assert.equal(tool(name)?.annotations?.destructiveHint, true, name);
+    }
+    for (const name of ['fiddle_list_lua_scripts', 'fiddle_add_lua_script',
+      'fiddle_remove_lua_script', 'fiddle_set_lua_script', 'fiddle_reload_lua_script',
+      'fiddle_get_project_settings', 'fiddle_update_project_settings',
+      'fiddle_configure_layer', 'fiddle_set_library_active',
+      'fiddle_create_group_bus', 'fiddle_update_group_bus', 'fiddle_delete_group_bus',
+      'fiddle_set_chair_output', 'fiddle_add_chair_send', 'fiddle_update_chair_send',
+      'fiddle_remove_chair_send', 'fiddle_add_insert', 'fiddle_update_insert',
+      'fiddle_remove_insert'])
+      assert.equal(tool(name)?.annotations?.openWorldHint, false, name);
+
+    await call('fiddle_list_lua_scripts', {}, 'lua.list', {});
+    await call('fiddle_list_lua_scripts', { query: 'humanize' }, 'lua.list', { query: 'humanize' });
+    await call('fiddle_add_lua_script', { layer_id: 'l', script: 'Humanize.lua' },
+      'lua.add', { layerId: 'l', script: 'Humanize.lua' });
+    await call('fiddle_remove_lua_script', { layer_id: 'l', index: 0 },
+      'lua.remove', { layerId: 'l', index: 0 });
+    await call('fiddle_set_lua_script',
+      { layer_id: 'l', index: 1, enabled: false, reset_params: true,
+        params: { amount: 0.5, mode: 'soft', on: true } },
+      'lua.configure',
+      { layerId: 'l', index: 1, enabled: false, resetParams: true,
+        params: { amount: 0.5, mode: 'soft', on: true } });
+    await call('fiddle_set_lua_script', { layer_id: 'l', index: 0, params: { amount: 2 } },
+      'lua.configure', { layerId: 'l', index: 0, params: { amount: 2 } });
+    await call('fiddle_reload_lua_script', { file_name: 'Humanize.lua' },
+      'lua.useFile', { fileName: 'Humanize.lua' });
+
+    await call('fiddle_get_project_settings', {}, 'settings.get', {});
+    await call('fiddle_update_project_settings', {
+      playback_delay_ms: 250,
+      dorico_duration_percents: { note: 95, staccato: 40 },
+      dorico_switch_lead_ticks: 10,
+      dorico_dynamics: {
+        midpoint: 0.5, lower_power: 1.5, upper_power: 2, min_level: -6, max_level: 6,
+        accent: 3, marcato: 4, tenuto: 1, ghost: 2,
+        primary_beat_stress: -1, beat_stress: 0,
+        unpitched_primary_beat_stress: 1, unpitched_beat_stress: 0.5
+      }
+    }, 'settings.update', {
+      playbackDelayMs: 250,
+      doricoDurationPercents: { note: 95, staccato: 40 },
+      doricoSwitchLeadTicks: 10,
+      doricoDynamics: {
+        midpoint: 0.5, lowerPower: 1.5, upperPower: 2, minLevel: -6, maxLevel: 6,
+        accent: 3, marcato: 4, tenuto: 1, ghost: 2,
+        primaryBeatStress: -1, beatStress: 0,
+        unpitchedPrimaryBeatStress: 1, unpitchedBeatStress: 0.5
+      }
+    });
+    // An empty nested object is dropped when another setting is given.
+    await call('fiddle_update_project_settings',
+      { playback_delay_ms: 0, dorico_dynamics: {} },
+      'settings.update', { playbackDelayMs: 0 });
+    await call('fiddle_update_project_settings', { dorico_dynamics: { beat_stress: 2 } },
+      'settings.update', { doricoDynamics: { beatStress: 2 } });
+
+    await call('fiddle_configure_layer', {
+      layer_id: 'l', expression_map_id: '', percussion_map_id: 'pm',
+      percussion_play_as: '', plugin_midi_channel: 0, program_index: 3, balance: -0.25
+    }, 'layers.configure', {
+      layerId: 'l', expressionMapId: '', percussionMapId: 'pm',
+      percussionPlayAs: '', pluginMidiChannel: 0, programIndex: 3, balance: -0.25
+    });
+    await call('fiddle_configure_layer', { layer_id: 'l', plugin_midi_channel: 16 },
+      'layers.configure', { layerId: 'l', pluginMidiChannel: 16 });
+    await call('fiddle_set_library_active', { library: 'BBCSO', active: false },
+      'library.setActive', { library: 'BBCSO', active: false });
+
+    await call('fiddle_create_group_bus', { name: 'Strings' },
+      'buses.create', { name: 'Strings' });
+    await call('fiddle_create_group_bus', { name: 'Strings', chair_ids: ['c1', 'c2'] },
+      'buses.create', { name: 'Strings', chairIds: ['c1', 'c2'] });
+    await call('fiddle_update_group_bus', {
+      bus_id: 'b', name: 'Winds', gain_db: -3, balance: 0.5, muted: true,
+      soloed: false, index: 2
+    }, 'buses.update', {
+      busId: 'b', name: 'Winds', gainDb: -3, balance: 0.5, muted: true,
+      soloed: false, index: 2
+    });
+    await call('fiddle_update_group_bus', { bus_id: 'c', gain_db: 0 },
+      'buses.update', { busId: 'c', gainDb: 0 });
+    await call('fiddle_delete_group_bus', { bus_id: 'b' }, 'buses.delete', { busId: 'b' });
+    await call('fiddle_set_chair_output', { chair_ids: ['c1'], bus_id: 'b' },
+      'chairs.setOutput', { chairIds: ['c1'], busId: 'b' });
+    await call('fiddle_set_chair_output', { chair_ids: ['c1', 'l2'], bus_id: '' },
+      'chairs.setOutput', { chairIds: ['c1', 'l2'], busId: '' });
+
+    await call('fiddle_add_chair_send', { chair_id: 'c', bus_id: 'b' },
+      'sends.add', { chairId: 'c', busId: 'b' });
+    await call('fiddle_add_chair_send', {
+      chair_id: 'c', bus_id: 'b', gain_db: -6, enabled: false, pre_fader: true,
+      show_on_strip: true
+    }, 'sends.add', {
+      chairId: 'c', busId: 'b', gainDb: -6, enabled: false, preFader: true,
+      showOnStrip: true
+    });
+    await call('fiddle_update_chair_send', {
+      chair_id: 'c', send_id: 's', bus_id: 'b2', gain_db: -10, enabled: true,
+      pre_fader: false, show_on_strip: false
+    }, 'sends.update', {
+      chairId: 'c', sendId: 's', busId: 'b2', gainDb: -10, enabled: true,
+      preFader: false, showOnStrip: false
+    });
+    await call('fiddle_update_chair_send', { chair_id: 'c', send_id: 's', gain_db: -1 },
+      'sends.update', { chairId: 'c', sendId: 's', gainDb: -1 });
+    await call('fiddle_remove_chair_send', { chair_id: 'c', send_id: 's' },
+      'sends.remove', { chairId: 'c', sendId: 's' });
+
+    await call('fiddle_add_insert',
+      { target_type: 'layer', target_id: 'l', plugin_uid: 42, position: 'post' },
+      'inserts.add', { targetType: 'layer', targetId: 'l', pluginUid: 42, position: 'post' });
+    await call('fiddle_add_insert', { target_type: 'master', plugin_uid: -7 },
+      'inserts.add', { targetType: 'master', pluginUid: -7 });
+    await call('fiddle_update_insert',
+      { target_type: 'bus', target_id: 'b', slot_id: 'i1', bypassed: true, position: 'pre', index: 0 },
+      'inserts.update',
+      { targetType: 'bus', targetId: 'b', slotId: 'i1', bypassed: true, position: 'pre', index: 0 });
+    await call('fiddle_update_insert', { target_type: 'master', slot_id: 'i1', index: 1 },
+      'inserts.update', { targetType: 'master', slotId: 'i1', index: 1 });
+    await call('fiddle_remove_insert', { target_type: 'layer', target_id: 'l', slot_id: 'i1' },
+      'inserts.remove', { targetType: 'layer', targetId: 'l', slotId: 'i1' });
+    await call('fiddle_remove_insert', { target_type: 'master', slot_id: 'i1' },
+      'inserts.remove', { targetType: 'master', slotId: 'i1' });
+
+    // Invalid arguments are refused before reaching Fiddle.
+    const invalid = [
+      ['fiddle_add_lua_script', { layer_id: '', script: 's' }],
+      ['fiddle_add_lua_script', { layer_id: 'l' }],
+      ['fiddle_remove_lua_script', { layer_id: 'l', index: -1 }],
+      ['fiddle_remove_lua_script', { layer_id: 'l', index: 0.5 }],
+      ['fiddle_set_lua_script', { layer_id: 'l', index: 0 }],
+      ['fiddle_set_lua_script', { layer_id: 'l', index: 0, reset_params: false }],
+      ['fiddle_set_lua_script', { layer_id: 'l', index: 0, params: {} }],
+      ['fiddle_set_lua_script', { layer_id: 'l', index: 0, params: { a: [1] } }],
+      ['fiddle_reload_lua_script', { file_name: '' }],
+      ['fiddle_update_project_settings', {}],
+      ['fiddle_update_project_settings', { dorico_duration_percents: {} }],
+      ['fiddle_update_project_settings', { dorico_dynamics: {} }],
+      ['fiddle_update_project_settings', { playback_delay_ms: 5001 }],
+      ['fiddle_update_project_settings', { playback_delay_ms: 1.5 }],
+      ['fiddle_update_project_settings', { dorico_duration_percents: { note: 0 } }],
+      ['fiddle_update_project_settings', { dorico_duration_percents: { staccato: 201 } }],
+      ['fiddle_update_project_settings', { dorico_switch_lead_ticks: 1921 }],
+      ['fiddle_update_project_settings', { dorico_dynamics: { midpoint: 1 } }],
+      ['fiddle_update_project_settings', { dorico_dynamics: { lower_power: 0 } }],
+      ['fiddle_update_project_settings', { dorico_dynamics: { min_level: 0.5 } }],
+      ['fiddle_update_project_settings', { dorico_dynamics: { min_level: 1 } }],
+      ['fiddle_update_project_settings', { dorico_dynamics: { max_level: -1 } }],
+      ['fiddle_update_project_settings', { dorico_dynamics: { accent: -0.5 } }],
+      ['fiddle_update_project_settings', { dorico_dynamics: { accent: 7 } }],
+      ['fiddle_update_project_settings', { dorico_dynamics: { ghost: -1 } }],
+      ['fiddle_update_project_settings', { dorico_dynamics: { primary_beat_stress: 7 } }],
+      ['fiddle_update_project_settings', { dorico_dynamics: { beat_stress: -7 } }],
+      ['fiddle_configure_layer', { layer_id: 'l' }],
+      ['fiddle_configure_layer', { layer_id: 'l', plugin_midi_channel: 17 }],
+      ['fiddle_configure_layer', { layer_id: 'l', program_index: -1 }],
+      ['fiddle_configure_layer', { layer_id: 'l', balance: 1.5 }],
+      ['fiddle_set_library_active', { library: '', active: true }],
+      ['fiddle_set_library_active', { library: 'L' }],
+      ['fiddle_create_group_bus', { name: '' }],
+      ['fiddle_create_group_bus', { name: 'B', chair_ids: [''] }],
+      ['fiddle_update_group_bus', { bus_id: 'b' }],
+      ['fiddle_update_group_bus', { bus_id: 'b', gain_db: 13 }],
+      ['fiddle_update_group_bus', { bus_id: 'b', name: '' }],
+      ['fiddle_delete_group_bus', { bus_id: '' }],
+      ['fiddle_set_chair_output', { chair_ids: [], bus_id: '' }],
+      ['fiddle_set_chair_output', { chair_ids: ['c'] }],
+      ['fiddle_add_chair_send', { chair_id: 'c', bus_id: '' }],
+      ['fiddle_add_chair_send', { chair_id: 'c', bus_id: 'b', gain_db: -121 }],
+      ['fiddle_update_chair_send', { chair_id: 'c', send_id: 's' }],
+      ['fiddle_update_chair_send', { chair_id: 'c', send_id: '', enabled: true }],
+      ['fiddle_remove_chair_send', { chair_id: 'c' }],
+      ['fiddle_add_insert', { target_type: 'layer', plugin_uid: 1 }],
+      ['fiddle_add_insert', { target_type: 'master', target_id: 'm', plugin_uid: 1 }],
+      ['fiddle_add_insert', { target_type: 'master', plugin_uid: 1, position: 'post' }],
+      ['fiddle_add_insert', { target_type: 'track', target_id: 't', plugin_uid: 1 }],
+      ['fiddle_add_insert', { target_type: 'bus', target_id: 'b', plugin_uid: 1.5 }],
+      ['fiddle_add_insert', { target_type: 'bus', target_id: 'b', plugin_uid: 1, position: 'mid' }],
+      ['fiddle_update_insert', { target_type: 'layer', target_id: 'l', slot_id: 'i' }],
+      ['fiddle_update_insert', { target_type: 'bus', slot_id: 'i', bypassed: true }],
+      ['fiddle_update_insert', { target_type: 'master', target_id: 'm', slot_id: 'i', bypassed: true }],
+      ['fiddle_update_insert', { target_type: 'master', slot_id: 'i', position: 'pre' }],
+      ['fiddle_update_insert', { target_type: 'layer', target_id: 'l', slot_id: 'i', index: -1 }],
+      ['fiddle_remove_insert', { target_type: 'layer', slot_id: 'i' }],
+      ['fiddle_remove_insert', { target_type: 'master', target_id: 'm', slot_id: 'i' }],
+      ['fiddle_remove_insert', { target_type: 'bus', target_id: 'b', slot_id: '' }]
+    ];
+    for (const [name, args] of invalid) {
+      const before = requests.length;
+      const result = await client.callTool({ name, arguments: args });
+      assert.equal(result.isError, true, `${name} ${JSON.stringify(args)}`);
+      assert.equal(requests.length, before, `${name} ${JSON.stringify(args)}`);
+    }
+
     await call('fiddle_undo', {}, 'history.undo', {});
     await call('fiddle_undo', { history: 'library' }, 'history.undo', { history: 'library' });
     await call('fiddle_redo', { history: 'project' }, 'history.redo', { history: 'project' });

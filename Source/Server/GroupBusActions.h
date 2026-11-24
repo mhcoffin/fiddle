@@ -90,6 +90,7 @@ public:
   }
 
   juce::String getDescription() const override { return "Add group bus"; }
+  const juce::String &busId() const noexcept { return busId_; }
 
 private:
   MixerModel &mixer_;
@@ -299,6 +300,7 @@ public:
     return "Add " + snapshot_.description.name + " to group bus";
   }
   bool succeeded() const override { return success_; }
+  const juce::String &slotId() const noexcept { return snapshot_.slotId; }
 
 private:
   MixerModel &mixer_;

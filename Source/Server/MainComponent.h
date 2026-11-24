@@ -397,6 +397,27 @@ private:
   AgentResponse agentPatchPlayerStatus(const juce::var &params);
   AgentResponse agentCapturePatchPlayer(const juce::var &params);
   AgentResponse agentClosePatchPlayer(const juce::var &params);
+  AgentResponse agentListLuaScripts(const juce::var &params);
+  AgentResponse agentAddLuaScript(const juce::var &params);
+  AgentResponse agentRemoveLuaScript(const juce::var &params);
+  AgentResponse agentConfigureLuaScript(const juce::var &params);
+  AgentResponse agentUseLuaFile(const juce::var &params);
+  AgentResponse agentGetProjectSettings(const juce::var &params);
+  AgentResponse agentUpdateProjectSettings(const juce::var &params);
+  AgentResponse agentConfigureLayer(const juce::var &params);
+  AgentResponse agentSetLibraryActive(const juce::var &params);
+  AgentResponse agentCreateGroupBus(const juce::var &params);
+  AgentResponse agentUpdateGroupBus(const juce::var &params);
+  AgentResponse agentDeleteGroupBus(const juce::var &params);
+  AgentResponse agentSetChairOutput(const juce::var &params);
+  AgentResponse agentAddChairSend(const juce::var &params);
+  AgentResponse agentUpdateChairSend(const juce::var &params);
+  AgentResponse agentRemoveChairSend(const juce::var &params);
+  AgentResponse agentAddInsert(const juce::var &params);
+  AgentResponse agentUpdateInsert(const juce::var &params);
+  AgentResponse agentRemoveInsert(const juce::var &params);
+  juce::String resolveAgentChairKey(const juce::String &id);
+  GroupBus *findExistingAgentChairBus(const juce::String &id);
   /// Why a setup edit can't run now, or empty.
   juce::String agentSetupBlocker(bool catalog) const;
   /// Refresh every view after a catalog edit; an open, unedited Library

@@ -383,4 +383,257 @@ LibraryEdit mergeLibraryEdit(const std::optional<LibraryCatalogSnapshot> &existi
   return edit;
 }
 
+juce::var projectSettingsToJson(const ProjectSettings &settings) {
+  auto *obj = new juce::DynamicObject();
+  obj->setProperty("playbackDelayMs", settings.playbackDelayMs);
+
+  auto *durations = new juce::DynamicObject();
+  durations->setProperty("note", settings.doricoDurationPercents[static_cast<size_t>(DurationCategory::Note)]);
+  durations->setProperty("staccato", settings.doricoDurationPercents[static_cast<size_t>(DurationCategory::Staccato)]);
+  durations->setProperty("staccatissimo", settings.doricoDurationPercents[static_cast<size_t>(DurationCategory::Staccatissimo)]);
+  durations->setProperty("legato", settings.doricoDurationPercents[static_cast<size_t>(DurationCategory::Legato)]);
+  durations->setProperty("tenuto", settings.doricoDurationPercents[static_cast<size_t>(DurationCategory::Tenuto)]);
+  durations->setProperty("marcato", settings.doricoDurationPercents[static_cast<size_t>(DurationCategory::Marcato)]);
+  obj->setProperty("doricoDurationPercents", juce::var(durations));
+
+  obj->setProperty("doricoSwitchLeadTicks", settings.doricoSwitchLeadTicks);
+
+  const auto &d = settings.doricoDynamics;
+  auto *dynamics = new juce::DynamicObject();
+  dynamics->setProperty("midpoint", d.midpoint);
+  dynamics->setProperty("lowerPower", d.lowerPower);
+  dynamics->setProperty("upperPower", d.upperPower);
+  dynamics->setProperty("minLevel", d.minLevel);
+  dynamics->setProperty("maxLevel", d.maxLevel);
+  dynamics->setProperty("accent", d.accent);
+  dynamics->setProperty("marcato", d.marcato);
+  dynamics->setProperty("tenuto", d.tenuto);
+  dynamics->setProperty("ghost", d.ghost);
+  dynamics->setProperty("primaryBeatStress", d.primaryBeatStress);
+  dynamics->setProperty("beatStress", d.beatStress);
+  dynamics->setProperty("unpitchedPrimaryBeatStress", d.unpitchedPrimaryBeatStress);
+  dynamics->setProperty("unpitchedBeatStress", d.unpitchedBeatStress);
+  obj->setProperty("doricoDynamics", juce::var(dynamics));
+
+  juce::Array<juce::var> locked;
+  for (const auto &id : settings.lockedChairIds)
+    locked.add(juce::String(id));
+  obj->setProperty("lockedChairIds", juce::var(locked));
+  return juce::var(obj);
+}
+
+ProjectSettingsEdit mergeProjectSettings(const ProjectSettings &current,
+                                         const juce::var &params) {
+  ProjectSettingsEdit edit;
+  edit.target = current;
+  const auto fail = [&](juce::String message) {
+    edit.ok = false;
+    edit.error = std::move(message);
+    return edit;
+  };
+  if (!params.isObject() || !params.getDynamicObject())
+    return fail("Settings parameters must be an object");
+
+  auto readIntRange = [](const juce::var &v, const char *name, int minVal, int maxVal,
+                         int &out, juce::String &err) -> bool {
+    if (!v.isInt() && !v.isInt64()) {
+      err = juce::String(name) + " must be an integer";
+      return false;
+    }
+    const auto n = static_cast<juce::int64>(v);
+    if (n < minVal || n > maxVal) {
+      err = juce::String(name) + " must be between " + juce::String(minVal) +
+            " and " + juce::String(maxVal);
+      return false;
+    }
+    out = static_cast<int>(n);
+    return true;
+  };
+  auto readDoubleRange = [](const juce::var &v, const char *name, double minVal, double maxVal,
+                            bool roundHundredths, double &out, juce::String &err) -> bool {
+    if (!v.isDouble() && !v.isInt() && !v.isInt64()) {
+      err = juce::String(name) + " must be a number";
+      return false;
+    }
+    const double d = static_cast<double>(v);
+    if (!std::isfinite(d) || d < minVal || d > maxVal) {
+      err = juce::String(name) + " must be between " + juce::String(minVal) +
+            " and " + juce::String(maxVal);
+      return false;
+    }
+    out = roundHundredths ? std::round(d * 100.0) / 100.0 : d;
+    return true;
+  };
+
+  bool anyProvided = false;
+  juce::String fieldError;
+  const auto &topProps = params.getDynamicObject()->getProperties();
+  for (const auto &entry : topProps) {
+    const auto key = entry.name.toString();
+    const auto &val = entry.value;
+    if (val.isVoid() || val.isUndefined())
+      continue;
+    if (key == "playbackDelayMs") {
+      if (!readIntRange(val, "playbackDelayMs", 0, 5000, edit.target.playbackDelayMs, fieldError))
+        return fail(fieldError);
+      anyProvided = true;
+    } else if (key == "doricoSwitchLeadTicks") {
+      if (!readIntRange(val, "doricoSwitchLeadTicks", 0, kMaxSwitchLeadTicks,
+                        edit.target.doricoSwitchLeadTicks, fieldError))
+        return fail(fieldError);
+      anyProvided = true;
+    } else if (key == "doricoDurationPercents") {
+      if (!val.isObject() || !val.getDynamicObject())
+        return fail("doricoDurationPercents must be an object");
+      static const std::map<juce::String, DurationCategory> kDurationKeys{
+          {"note", DurationCategory::Note},
+          {"staccato", DurationCategory::Staccato},
+          {"staccatissimo", DurationCategory::Staccatissimo},
+          {"legato", DurationCategory::Legato},
+          {"tenuto", DurationCategory::Tenuto},
+          {"marcato", DurationCategory::Marcato},
+      };
+      for (const auto &durEntry : val.getDynamicObject()->getProperties()) {
+        if (durEntry.value.isVoid() || durEntry.value.isUndefined())
+          continue;
+        const auto durKey = durEntry.name.toString();
+        const auto it = kDurationKeys.find(durKey);
+        if (it == kDurationKeys.end())
+          return fail("Unknown doricoDurationPercents key: " + durKey);
+        int parsed = 0;
+        if (!readIntRange(durEntry.value, ("doricoDurationPercents." + durKey).toRawUTF8(),
+                          kMinDurationPercent, kMaxDurationPercent, parsed, fieldError))
+          return fail(fieldError);
+        edit.target.doricoDurationPercents[static_cast<size_t>(it->second)] = parsed;
+        anyProvided = true;
+      }
+    } else if (key == "doricoDynamics") {
+      if (!val.isObject() || !val.getDynamicObject())
+        return fail("doricoDynamics must be an object");
+      auto &d = edit.target.doricoDynamics;
+      for (const auto &dynEntry : val.getDynamicObject()->getProperties()) {
+        if (dynEntry.value.isVoid() || dynEntry.value.isUndefined())
+          continue;
+        const auto dynKey = dynEntry.name.toString();
+        const auto &dv = dynEntry.value;
+        if (dynKey == "midpoint") {
+          if (!readDoubleRange(dv, "doricoDynamics.midpoint", 0.01, 0.99, false, d.midpoint, fieldError))
+            return fail(fieldError);
+        } else if (dynKey == "lowerPower") {
+          if (!readDoubleRange(dv, "doricoDynamics.lowerPower", 0.1, 8.0, false, d.lowerPower, fieldError))
+            return fail(fieldError);
+        } else if (dynKey == "upperPower") {
+          if (!readDoubleRange(dv, "doricoDynamics.upperPower", 0.1, 8.0, false, d.upperPower, fieldError))
+            return fail(fieldError);
+        } else if (dynKey == "minLevel") {
+          if (!readIntRange(dv, "doricoDynamics.minLevel", -12, 0, d.minLevel, fieldError))
+            return fail(fieldError);
+        } else if (dynKey == "maxLevel") {
+          if (!readIntRange(dv, "doricoDynamics.maxLevel", 0, 12, d.maxLevel, fieldError))
+            return fail(fieldError);
+        } else if (dynKey == "accent") {
+          if (!readDoubleRange(dv, "doricoDynamics.accent", 0.0, 6.0, true, d.accent, fieldError))
+            return fail(fieldError);
+        } else if (dynKey == "marcato") {
+          if (!readDoubleRange(dv, "doricoDynamics.marcato", 0.0, 6.0, true, d.marcato, fieldError))
+            return fail(fieldError);
+        } else if (dynKey == "tenuto") {
+          if (!readDoubleRange(dv, "doricoDynamics.tenuto", 0.0, 6.0, true, d.tenuto, fieldError))
+            return fail(fieldError);
+        } else if (dynKey == "ghost") {
+          if (!readDoubleRange(dv, "doricoDynamics.ghost", 0.0, 6.0, true, d.ghost, fieldError))
+            return fail(fieldError);
+        } else if (dynKey == "primaryBeatStress") {
+          if (!readDoubleRange(dv, "doricoDynamics.primaryBeatStress", -6.0, 6.0, true,
+                               d.primaryBeatStress, fieldError))
+            return fail(fieldError);
+        } else if (dynKey == "beatStress") {
+          if (!readDoubleRange(dv, "doricoDynamics.beatStress", -6.0, 6.0, true,
+                               d.beatStress, fieldError))
+            return fail(fieldError);
+        } else if (dynKey == "unpitchedPrimaryBeatStress") {
+          if (!readDoubleRange(dv, "doricoDynamics.unpitchedPrimaryBeatStress", -6.0, 6.0, true,
+                               d.unpitchedPrimaryBeatStress, fieldError))
+            return fail(fieldError);
+        } else if (dynKey == "unpitchedBeatStress") {
+          if (!readDoubleRange(dv, "doricoDynamics.unpitchedBeatStress", -6.0, 6.0, true,
+                               d.unpitchedBeatStress, fieldError))
+            return fail(fieldError);
+        } else {
+          return fail("Unknown doricoDynamics key: " + dynKey);
+        }
+        anyProvided = true;
+      }
+    } else {
+      return fail("Unknown project setting: " + key);
+    }
+  }
+
+  if (!anyProvided)
+    return fail("Provide at least one project setting to update");
+  if (edit.target.doricoDynamics.minLevel >= edit.target.doricoDynamics.maxLevel)
+    return fail("doricoDynamics.minLevel must be less than doricoDynamics.maxLevel");
+
+  edit.ok = true;
+  edit.changed = !(edit.target == current);
+  return edit;
+}
+
+std::optional<InsertTarget> parseInsertTarget(const juce::var &params,
+                                              bool allowPosition,
+                                              juce::String &error) {
+  if (!params.isObject()) {
+    error = "Insert parameters must be an object";
+    return std::nullopt;
+  }
+  const auto typeStr = params["targetType"].toString().trim();
+  InsertTarget result;
+  if (typeStr == "layer") {
+    result.kind = InsertTargetKind::layer;
+  } else if (typeStr == "bus") {
+    result.kind = InsertTargetKind::bus;
+  } else if (typeStr == "master") {
+    result.kind = InsertTargetKind::master;
+  } else {
+    error = "targetType must be layer, bus, or master";
+    return std::nullopt;
+  }
+
+  const auto targetId = params["targetId"].toString().trim();
+  if (result.kind == InsertTargetKind::master) {
+    if (targetId.isNotEmpty()) {
+      error = "targetId must be omitted when targetType is master";
+      return std::nullopt;
+    }
+  } else {
+    if (targetId.isEmpty()) {
+      error = "targetId is required when targetType is " + typeStr;
+      return std::nullopt;
+    }
+    result.targetId = targetId;
+  }
+
+  if (params.hasProperty("position") && !params["position"].isVoid() && !params["position"].isUndefined()) {
+    if (!allowPosition) {
+      error = "position is not supported for this operation";
+      return std::nullopt;
+    }
+    if (result.kind == InsertTargetKind::master) {
+      error = "position is not supported when targetType is master";
+      return std::nullopt;
+    }
+    const auto pos = params["position"].toString().trim();
+    if (pos == "pre") {
+      result.position = InsertPosition::pre;
+    } else if (pos == "post") {
+      result.position = InsertPosition::post;
+    } else {
+      error = "position must be pre or post";
+      return std::nullopt;
+    }
+  }
+
+  return result;
+}
+
 } // namespace fiddle::agent

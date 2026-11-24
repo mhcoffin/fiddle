@@ -41,6 +41,8 @@ Read-only:
 | `fiddle_find_patches` | Patches across every library that could play a chair or instrument: the same instrument, a variant, or a percussion map that covers it (`matchedBy`). Also by words or player. |
 | `fiddle_get_library_setup` | Guided-setup progress for one library. |
 | `fiddle_get_chairs` | Chairs (including empty ones) with instrument, role, MIDI port and channel, kit, layers and bridge-map check (`bridge`); kits; and `templateStatus` (`dirty`, `projectCopy`, `downgradedMaps`). Filter by words, chair, or chairs without layers; a filtered answer lists only those chairs' kits. |
+| `fiddle_list_lua_scripts` | Lua MIDI FX scripts ("Fiddles") in Fiddle's catalog, with metadata and declared parameters. |
+| `fiddle_get_project_settings` | Project playback settings: `playbackDelayMs`, `doricoDurationPercents`, `doricoSwitchLeadTicks`, `doricoDynamics` (curve, articulation deltas, pitched and unpitched beat stress) and `lockedChairIds`, plus the read-only `effectivePlaybackDelayMs` and `renderWorkers`. |
 | `fiddle_get_bridge_maps` | Whether Dorico plays the chairs: installed bridge-map sections and available built-in updates, chair counts by bridge state, and the chairs that need attention, with what to do. |
 | `fiddle_list_score_test_runs` | Recent score test runs with pass/fail and note counts. |
 | `fiddle_get_score_test_run` | A score test run explained by its ID: failed, missing and extra notes, part bindings, bridge state, and optionally one note's checks and the MIDI around it. |
@@ -63,6 +65,16 @@ Edits:
 | `fiddle_install_playback_template` | Write the Dorico playback template for the current chairs. | none |
 | `fiddle_update_layers_from_library` | Reload a layer (and its kit's linked copies), or every layer using a patch, from the library patch, as Update from Library does. | project |
 | `fiddle_update_bridge_maps` | Use this Fiddle's built-in bridge maps for one section or every section with an update. | project |
+| `fiddle_add_lua_script`, `fiddle_remove_lua_script` | Add a Lua MIDI FX script to a layer (by path, filename or display name), or remove one by its 0-based index in the layer's `luaProcessors`. | project |
+| `fiddle_set_lua_script` | Enable or bypass a layer's Lua script, reset its parameters to defaults, and/or set named parameter values, in one step. | project |
+| `fiddle_reload_lua_script` | Switch layers running an older saved copy of a Lua script to the file on disk ("Use new file"). | project |
+| `fiddle_update_project_settings` | Playback delay, Dorico duration percents, keyswitch lead ticks, and the Dorico dynamics curve, articulation deltas and beat stress; omitted fields keep their values. | project |
+| `fiddle_configure_layer` | A layer's expression map, percussion map (kit-linked layers stay in sync), percussion play-as, plug-in MIDI channel (0 = Dorico's), built-in program, or balance; `""` clears a map or resets play-as. | project |
+| `fiddle_set_library_active` | Activate or deactivate every layer of a sample library. | project |
+| `fiddle_create_group_bus`, `fiddle_update_group_bus`, `fiddle_delete_group_bus` | Create a group bus (optionally routing chairs to it); change a group bus's name, gain, balance, mute, solo or bank position, or a chair bus's gain, balance, mute or solo; delete a group bus (its chairs return to Master and sends to it are removed). | project |
+| `fiddle_set_chair_output` | Route chairs (by chair, chair bus or layer ID) to a group bus, or `""` for Master. | project |
+| `fiddle_add_chair_send`, `fiddle_update_chair_send`, `fiddle_remove_chair_send` | Add a send from a chair to a group bus (default -12 dB, enabled, post-fader), change its bus, gain, enabled, pre-fader or strip visibility, or remove it. | project |
+| `fiddle_add_insert`, `fiddle_update_insert`, `fiddle_remove_insert` | Add an effect VST3 insert to a layer, bus or master (pre- or post-fader for layers and buses); bypass, reorder or move one; or remove one. | project |
 | `fiddle_set_patch_preset_with_user` | Open a patch's player window, ask the user to choose its preset there, and capture it. | library |
 | `fiddle_open_patch_player`, `fiddle_get_patch_player`, `fiddle_capture_patch_player`, `fiddle_close_patch_player` | The same steps one at a time, for clients that can't ask the user. | library (capture) |
 | `fiddle_undo`, `fiddle_redo` | Step the project history (default) or the library history. | either |
@@ -80,8 +92,9 @@ Conventions:
 - Undo and Redo answer with the step they moved and both histories, not the
   whole mixer. Chair edits return only the chairs they touched.
 
-Tools are annotated for MCP clients: reads are read-only; deletions, layer
-removal and updating, and template installation are destructive; setters are idempotent.
+Tools are annotated for MCP clients: reads are read-only; deletions, removing a
+layer, Lua script, send or insert, updating layers from a library, and template
+installation are destructive; setters are idempotent.
 The score test tools read run records from
 `~/Library/Application Support/Fiddle/ScoreTests/runs` directly
 (`FIDDLE_SCORE_TEST_RUNS_DIR` overrides it), so they work when Fiddle is not
@@ -90,8 +103,8 @@ interact with the local Fiddle process and paths supplied by the user.
 
 The C++ side is `AgentControl.cpp` (a table from wire method to handler) with
 the request logic that needs no running app in `AgentSetupRequests.{h,cpp}`
-(`AgentSetupRequestsTest`). The adapter is `mcp/src/index.ts` and
-`mcp/src/setup-tools.ts`.
+(`AgentSetupRequestsTest`). The adapter is `mcp/src/index.ts`,
+`mcp/src/setup-tools.ts` and `mcp/src/config-tools.ts`.
 
 ## Setting up a library with an agent
 

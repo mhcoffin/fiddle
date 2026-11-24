@@ -9,15 +9,23 @@
 #include "ChairActions.h"
 #include "ChairLayerActions.h"
 #include "FiddleConfig.h"
+#include "GroupBusActions.h"
+#include "GroupBusCommandService.h"
 #include "LibraryCatalogAction.h"
 #include "LuaParamJson.h"
+#include "MasterAudioActions.h"
+#include "MasterAudioCommandService.h"
 #include "MixerCommandService.h"
 #include "PercussionMap.h"
 #include "PluginJsHandlers.h"
 #include "ProjectRestoreService.h"
+#include "ProjectSettingsAction.h"
+#include "StripAudioActions.h"
+#include "StripAudioCommandService.h"
 #include "UndoActions.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -208,6 +216,25 @@ AgentControlServer::Response MainComponent::handleAgentControlRequest(
       {"patch.player.status", member(&MainComponent::agentPatchPlayerStatus)},
       {"patch.player.capture", member(&MainComponent::agentCapturePatchPlayer)},
       {"patch.player.close", member(&MainComponent::agentClosePatchPlayer)},
+      {"lua.list", member(&MainComponent::agentListLuaScripts)},
+      {"lua.add", member(&MainComponent::agentAddLuaScript)},
+      {"lua.remove", member(&MainComponent::agentRemoveLuaScript)},
+      {"lua.configure", member(&MainComponent::agentConfigureLuaScript)},
+      {"lua.useFile", member(&MainComponent::agentUseLuaFile)},
+      {"settings.get", member(&MainComponent::agentGetProjectSettings)},
+      {"settings.update", member(&MainComponent::agentUpdateProjectSettings)},
+      {"layers.configure", member(&MainComponent::agentConfigureLayer)},
+      {"library.setActive", member(&MainComponent::agentSetLibraryActive)},
+      {"buses.create", member(&MainComponent::agentCreateGroupBus)},
+      {"buses.update", member(&MainComponent::agentUpdateGroupBus)},
+      {"buses.delete", member(&MainComponent::agentDeleteGroupBus)},
+      {"chairs.setOutput", member(&MainComponent::agentSetChairOutput)},
+      {"sends.add", member(&MainComponent::agentAddChairSend)},
+      {"sends.update", member(&MainComponent::agentUpdateChairSend)},
+      {"sends.remove", member(&MainComponent::agentRemoveChairSend)},
+      {"inserts.add", member(&MainComponent::agentAddInsert)},
+      {"inserts.update", member(&MainComponent::agentUpdateInsert)},
+      {"inserts.remove", member(&MainComponent::agentRemoveInsert)},
   };
   const auto handler = handlers.find(method);
   if (handler == handlers.end())
@@ -423,6 +450,8 @@ juce::var MainComponent::agentLayerResult(const juce::String &stripId,
 }
 
 void MainComponent::agentMixerChanged() {
+  for (auto *bus : mixer_.getAllBuses())
+    setupGroupBusAudioCallbacks(*bus);
   saveAllStripsToDB(false);
   pushMixerState();
   pushGroupBusState();
@@ -2245,6 +2274,1218 @@ AgentControlServer::Response MainComponent::agentClosePatchPlayer(const juce::va
   auto *result = new juce::DynamicObject();
   result->setProperty("closed", wasOpen);
   return Response::success(juce::var(result));
+}
+
+// ── Lua MIDI FX ("Fiddles") ──────────────────────────────────────────────
+
+AgentControlServer::Response MainComponent::agentListLuaScripts(const juce::var &params) {
+  const auto query = text(params, "query");
+  juce::Array<juce::var> scripts;
+  for (const auto &meta : luaCatalog_.plugins()) {
+    const auto fileName =
+        juce::String::fromUTF8(std::filesystem::path(meta.filePath).filename().string().c_str());
+    const auto name = juce::String::fromUTF8(meta.name.c_str());
+    const auto author = juce::String::fromUTF8(meta.author.c_str());
+    const auto description = juce::String::fromUTF8(meta.description.c_str());
+    if (query.isNotEmpty() &&
+        !agent::matchesSearch(name + " " + fileName + " " + author + " " + description, query))
+      continue;
+    auto *item = new juce::DynamicObject();
+    item->setProperty("name", name);
+    item->setProperty("version", juce::String::fromUTF8(meta.version.c_str()));
+    item->setProperty("author", author);
+    item->setProperty("description", description);
+    item->setProperty("filePath", juce::String::fromUTF8(meta.filePath.c_str()));
+    item->setProperty("fileName", fileName);
+    juce::Array<juce::var> declaredParams;
+    for (const auto &param : meta.params) {
+      auto *p = new juce::DynamicObject();
+      p->setProperty("name", juce::String::fromUTF8(param.name.c_str()));
+      p->setProperty("label", juce::String::fromUTF8(param.label.c_str()));
+      p->setProperty("type", juce::String(param.type));
+      if (!param.unit.empty())
+        p->setProperty("unit", juce::String::fromUTF8(param.unit.c_str()));
+      if (!param.description.empty())
+        p->setProperty("description", juce::String::fromUTF8(param.description.c_str()));
+      if (param.type == "int" || param.type == "float") {
+        p->setProperty("min", param.min);
+        p->setProperty("max", param.max);
+        p->setProperty("step", param.step);
+        p->setProperty("control", juce::String(param.control));
+        if (!param.zeroLabel.empty())
+          p->setProperty("zeroLabel", juce::String::fromUTF8(param.zeroLabel.c_str()));
+        if (param.randomize)
+          p->setProperty("randomize", true);
+      }
+      if (param.type == "enum") {
+        juce::Array<juce::var> options;
+        for (const auto &option : param.options)
+          options.add(juce::String::fromUTF8(option.c_str()));
+        p->setProperty("options", juce::var(options));
+      }
+      p->setProperty("default", luaParamToVar(param.defaultValue));
+      declaredParams.add(juce::var(p));
+    }
+    item->setProperty("params", juce::var(declaredParams));
+    scripts.add(juce::var(item));
+  }
+  return Response::success(object({{"scripts", juce::var(scripts)}}));
+}
+
+AgentControlServer::Response MainComponent::agentAddLuaScript(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto layerId = text(params, "layerId");
+  const auto script = text(params, "script");
+  if (layerId.isEmpty())
+    return Response::failure("layerId is required");
+  if (script.isEmpty())
+    return Response::failure("script is required");
+  if (!mixer_.getStrip(layerId))
+    return Response::failure("Layer not found: " + layerId);
+
+  const auto scriptStr = script.toStdString();
+  const auto *meta = luaCatalog_.findByPath(scriptStr);
+  if (!meta) {
+    const auto base = std::filesystem::path(scriptStr).filename().string();
+    meta = luaCatalog_.findByFileName(base);
+  }
+  if (!meta) {
+    for (const auto &candidate : luaCatalog_.plugins()) {
+      if (juce::String::fromUTF8(candidate.name.c_str()).equalsIgnoreCase(script)) {
+        meta = &candidate;
+        break;
+      }
+    }
+  }
+  if (!meta)
+    return Response::failure("Lua script not found in catalog: " + script);
+
+  if (!undoManager_.perform(std::make_unique<AddLuaPluginAction>(
+          mixer_, luaCatalog_, layerId, meta->filePath)))
+    return Response::failure("Could not add Lua script (failed to load): " + script);
+
+  agentMixerChanged();
+  return Response::success(agentLayerResult(layerId, true));
+}
+
+AgentControlServer::Response MainComponent::agentRemoveLuaScript(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto layerId = text(params, "layerId");
+  if (layerId.isEmpty())
+    return Response::failure("layerId is required");
+  auto *strip = mixer_.getStrip(layerId);
+  if (!strip)
+    return Response::failure("Layer not found: " + layerId);
+  if (!params.hasProperty("index") || !(params["index"].isInt() || params["index"].isInt64()))
+    return Response::failure("index must be a non-negative integer");
+  const int index = static_cast<int>(params["index"]);
+  {
+    auto lock = strip->lockMidiState();
+    if (index < 0 || static_cast<std::size_t>(index) >= strip->luaPlugins.size())
+      return Response::failure("Lua script index out of range: " + juce::String(index));
+  }
+  if (!undoManager_.perform(std::make_unique<RemoveLuaPluginAction>(mixer_, layerId, index)))
+    return Response::failure("Could not remove Lua script at index " + juce::String(index));
+
+  agentMixerChanged();
+  return Response::success(agentLayerResult(layerId, true));
+}
+
+AgentControlServer::Response MainComponent::agentConfigureLuaScript(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto layerId = text(params, "layerId");
+  if (layerId.isEmpty())
+    return Response::failure("layerId is required");
+  auto *strip = mixer_.getStrip(layerId);
+  if (!strip)
+    return Response::failure("Layer not found: " + layerId);
+  if (!params.hasProperty("index") || !(params["index"].isInt() || params["index"].isInt64()))
+    return Response::failure("index must be a non-negative integer");
+  const int index = static_cast<int>(params["index"]);
+
+  bool scriptLoaded = false;
+  {
+    auto lock = strip->lockMidiState();
+    if (index < 0 || static_cast<std::size_t>(index) >= strip->luaPlugins.size())
+      return Response::failure("Lua script index out of range: " + juce::String(index));
+    scriptLoaded = strip->luaPlugins[static_cast<std::size_t>(index)]->isLoaded();
+  }
+
+  std::optional<bool> enabled;
+  if (params.hasProperty("enabled") && !params["enabled"].isVoid() && !params["enabled"].isUndefined()) {
+    if (!params["enabled"].isBool())
+      return Response::failure("enabled must be a boolean");
+    enabled = static_cast<bool>(params["enabled"]);
+  }
+
+  bool resetParams = false;
+  if (params.hasProperty("resetParams") && !params["resetParams"].isVoid() &&
+      !params["resetParams"].isUndefined()) {
+    if (!params["resetParams"].isBool())
+      return Response::failure("resetParams must be a boolean");
+    resetParams = static_cast<bool>(params["resetParams"]);
+  }
+
+  SetLuaParamsAction::Values paramUpdates;
+  if (params.hasProperty("params") && !params["params"].isVoid() && !params["params"].isUndefined()) {
+    if (!params["params"].isObject() || !params["params"].getDynamicObject())
+      return Response::failure("params must be an object");
+    for (const auto &entry : params["params"].getDynamicObject()->getProperties()) {
+      const auto value = luaParamFromVar(entry.value);
+      if (!value)
+        return Response::failure("Invalid value type for Lua parameter: " + entry.name.toString());
+      paramUpdates[entry.name.toString().toStdString()] = *value;
+    }
+  }
+
+  if (!enabled.has_value() && !resetParams && paramUpdates.empty())
+    return Response::failure("Provide enabled, resetParams: true, or at least one parameter");
+
+  std::vector<std::unique_ptr<UndoableAction>> actions;
+  if (enabled.has_value()) {
+    auto enableAction = std::make_unique<SetLuaEnabledAction>(mixer_, layerId, index, *enabled);
+    if (!enableAction->isNoOp())
+      actions.push_back(std::move(enableAction));
+  }
+  if (resetParams || !paramUpdates.empty()) {
+    if (!scriptLoaded)
+      return Response::failure("Cannot change parameters on a Lua script that failed to load");
+    juce::String paramError;
+    auto paramsAction =
+        SetLuaParamsAction::many(mixer_, layerId, index, resetParams, paramUpdates, &paramError);
+    if (!paramsAction)
+      return Response::failure(paramError.isNotEmpty() ? paramError
+                                                       : juce::String("Invalid Lua parameters"));
+    if (!paramsAction->isNoOp())
+      actions.push_back(std::move(paramsAction));
+  }
+
+  if (actions.empty())
+    return Response::success(agentLayerResult(layerId, false));
+
+  std::unique_ptr<UndoableAction> combined =
+      actions.size() == 1
+          ? std::move(actions.front())
+          : std::make_unique<CompoundAction>("Configure Lua script", std::move(actions));
+  const bool changed = undoManager_.perform(std::move(combined));
+  if (changed)
+    agentMixerChanged();
+  return Response::success(agentLayerResult(layerId, changed));
+}
+
+AgentControlServer::Response MainComponent::agentUseLuaFile(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto rawName = text(params, "fileName");
+  if (rawName.isEmpty())
+    return Response::failure("fileName is required");
+  const auto fileName = std::filesystem::path(rawName.toStdString()).filename().string();
+  if (fileName.empty())
+    return Response::failure("fileName is required");
+
+  auto action = std::make_unique<UseLuaFileAction>(mixer_, fileName);
+  const auto error = action->error();
+  const bool changed = undoManager_.perform(std::move(action));
+  if (!changed) {
+    if (!error.empty()) {
+      pushMixerState(false);
+      return Response::failure("Could not reload " + juce::String::fromUTF8(fileName.c_str()) +
+                               ": " + juce::String::fromUTF8(error.c_str()));
+    }
+    return Response::success(object({{"changed", false},
+                                     {"fileName", juce::String::fromUTF8(fileName.c_str())},
+                                     {"status", agentStatus()}}));
+  }
+  agentMixerChanged();
+  return Response::success(object({{"changed", true},
+                                   {"fileName", juce::String::fromUTF8(fileName.c_str())},
+                                   {"status", agentStatus()}}));
+}
+
+// ── Project settings ─────────────────────────────────────────────────────
+
+AgentControlServer::Response MainComponent::agentGetProjectSettings(const juce::var &) {
+  auto result = agent::projectSettingsToJson(mixer_.projectSettings());
+  if (auto *obj = result.getDynamicObject()) {
+    obj->setProperty("effectivePlaybackDelayMs",
+                     reportedPlaybackDelayMs_.load(std::memory_order_relaxed));
+    obj->setProperty("renderWorkers",
+                     object({{"current", mixer_.renderWorkerCount()},
+                             {"max", MixerModel::maximumRenderWorkerCount()}}));
+  }
+  return Response::success(result);
+}
+
+AgentControlServer::Response MainComponent::agentUpdateProjectSettings(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto edit = agent::mergeProjectSettings(mixer_.projectSettings(), params);
+  if (!edit.ok)
+    return Response::failure(edit.error);
+
+  bool changed = false;
+  if (edit.changed) {
+    changed = undoManager_.perform(std::make_unique<SetProjectSettingsAction>(
+        mixer_, edit.target, "Update project settings"));
+    if (changed) {
+      agentMixerChanged();
+      pushConfigStatus();
+    }
+  }
+  auto settingsJson = agent::projectSettingsToJson(mixer_.projectSettings());
+  if (auto *obj = settingsJson.getDynamicObject()) {
+    obj->setProperty("effectivePlaybackDelayMs",
+                     reportedPlaybackDelayMs_.load(std::memory_order_relaxed));
+    obj->setProperty("renderWorkers",
+                     object({{"current", mixer_.renderWorkerCount()},
+                             {"max", MixerModel::maximumRenderWorkerCount()}}));
+  }
+  return Response::success(object({{"changed", changed},
+                                   {"settings", settingsJson},
+                                   {"status", agentStatus()}}));
+}
+
+// ── Layer configuration & library activation ─────────────────────────────
+
+AgentControlServer::Response MainComponent::agentConfigureLayer(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto layerId = text(params, "layerId");
+  if (layerId.isEmpty())
+    return Response::failure("layerId is required");
+  auto *strip = mixer_.getStrip(layerId);
+  if (!strip)
+    return Response::failure("Layer not found: " + layerId);
+
+  const auto hasDefined = [&](const char *key) {
+    return params.hasProperty(key) && !params[key].isVoid() && !params[key].isUndefined();
+  };
+
+  const bool hasExprMap = hasDefined("expressionMapId");
+  const bool hasPercMap = hasDefined("percussionMapId");
+  const bool hasPlayAs = hasDefined("percussionPlayAs");
+  const bool hasMidiCh = hasDefined("pluginMidiChannel");
+  const bool hasProgram = hasDefined("programIndex");
+  const bool hasBalance = hasDefined("balance");
+  if (!hasExprMap && !hasPercMap && !hasPlayAs && !hasMidiCh && !hasProgram && !hasBalance)
+    return Response::failure("Provide at least one layer setting to configure");
+
+  // Validate every requested override before building or running any action.
+  std::optional<ExpressionMapAssignment> exprTarget;
+  if (hasExprMap) {
+    if (!params["expressionMapId"].isString())
+      return Response::failure("expressionMapId must be a string");
+    const auto mapId = params["expressionMapId"].toString().trim();
+    if (mapId.isEmpty()) {
+      exprTarget = ExpressionMapAssignment{};
+    } else {
+      auto assignment = loadStoredExpressionMap(mapId.toStdString());
+      if (!assignment.data)
+        return Response::failure("Expression map not found: " + mapId);
+      exprTarget = std::move(assignment);
+    }
+  }
+
+  std::optional<PercussionMapAssignment> percTarget;
+  if (hasPercMap) {
+    if (!params["percussionMapId"].isString())
+      return Response::failure("percussionMapId must be a string");
+    const auto mapId = params["percussionMapId"].toString().trim();
+    if (mapId.isEmpty()) {
+      percTarget = PercussionMapAssignment{};
+    } else {
+      auto assignment = loadPercussionMap(mapId.toStdString());
+      if (!assignment.map)
+        return Response::failure("Percussion map not found: " + mapId);
+      percTarget = std::move(assignment);
+    }
+  }
+
+  std::optional<std::string> playAsTarget;
+  if (hasPlayAs) {
+    if (!params["percussionPlayAs"].isString())
+      return Response::failure("percussionPlayAs must be a string");
+    const auto wanted = params["percussionPlayAs"].toString().trim().toStdString();
+    const auto effectiveMap = percTarget.has_value() ? percTarget->map : strip->percussionMap;
+    if (!wanted.empty()) {
+      if (!effectiveMap)
+        return Response::failure("Cannot set percussionPlayAs when the layer has no percussion map");
+      const auto listed = effectiveMap->instrumentsInOrder();
+      if (std::find(listed.begin(), listed.end(), wanted) == listed.end())
+        return Response::failure("Percussion map does not list instrument: " +
+                                 juce::String::fromUTF8(wanted.c_str()));
+    }
+    playAsTarget = wanted;
+  }
+
+  std::optional<int> midiChannelTarget;
+  if (hasMidiCh) {
+    const auto &v = params["pluginMidiChannel"];
+    if (!v.isInt() && !v.isInt64())
+      return Response::failure("pluginMidiChannel must be an integer between 0 and 16");
+    const int ch = static_cast<int>(v);
+    if (ch < 0 || ch > 16)
+      return Response::failure("pluginMidiChannel must be between 0 and 16");
+    midiChannelTarget = ch;
+  }
+
+  std::optional<int> programTarget;
+  HostedPluginSlot::ProgramState beforeProgram;
+  if (hasProgram) {
+    const auto &v = params["programIndex"];
+    if (!v.isInt() && !v.isInt64())
+      return Response::failure("programIndex must be a non-negative integer");
+    const int idx = static_cast<int>(v);
+    if (strip->pluginUid == 0 || !strip->hasPlugin())
+      return Response::failure("Layer has no loaded plug-in to select a program on");
+    const auto info = strip->programInfo();
+    if (!info || info->numPrograms <= 0)
+      return Response::failure("Plug-in does not expose selectable VST3 programs");
+    if (idx < 0 || idx >= info->numPrograms)
+      return Response::failure("programIndex out of range (0.." +
+                               juce::String(info->numPrograms - 1) + ")");
+    if (!strip->capturePluginProgramState(beforeProgram))
+      return Response::failure("Could not read current plug-in program state");
+    programTarget = idx;
+  }
+
+  std::optional<float> balanceTarget;
+  if (hasBalance) {
+    const auto &v = params["balance"];
+    if (!v.isDouble() && !v.isInt() && !v.isInt64())
+      return Response::failure("balance must be a number between -1 and 1");
+    const double b = static_cast<double>(v);
+    if (!std::isfinite(b) || b < -1.0 || b > 1.0)
+      return Response::failure("balance must be between -1 and 1");
+    balanceTarget = static_cast<float>(b);
+  }
+
+  std::vector<std::unique_ptr<UndoableAction>> actions;
+
+  if (exprTarget.has_value()) {
+    auto before = strip->snapshotExpressionMap();
+    const bool same = (before.data ? before.data->entityID : std::string{}) ==
+                          (exprTarget->data ? exprTarget->data->entityID : std::string{}) &&
+                      before.sourcePath == exprTarget->sourcePath &&
+                      before.sourceXml == exprTarget->sourceXml;
+    if (!same)
+      actions.push_back(std::make_unique<SetExpressionMapAction>(
+          mixer_, layerId, std::move(before), *exprTarget));
+  }
+
+  const auto samePerc = [](const PercussionMapAssignment &a, const PercussionMapAssignment &b) {
+    return (a.map ? a.map->entityId : std::string{}) == (b.map ? b.map->entityId : std::string{}) &&
+           a.sourceXml == b.sourceXml && a.playAs == b.playAs;
+  };
+  if (percTarget.has_value()) {
+    // Keep percussion kit-linked layers synced on the percussion map (matching assignPercussionMap).
+    std::vector<juce::String> stripIds{layerId};
+    auto *repository = db_.getLibraryRoutingRepository();
+    if (const auto layer = repository ? repository->getLayer(layerId.toStdString()) : std::nullopt)
+      for (const auto &linked : kitLinkedLayers(*layer))
+        if (linked.id != layer->id && mixer_.getStrip(juce::String(linked.id)))
+          stripIds.push_back(juce::String(linked.id));
+    for (const auto &id : stripIds) {
+      auto before = mixer_.getStrip(id)->snapshotPercussionMap();
+      const auto desiredPlayAs =
+          (id == layerId && playAsTarget.has_value()) ? *playAsTarget : before.playAs;
+      auto after = keepingPlayAs(*percTarget, desiredPlayAs);
+      if (!samePerc(before, after))
+        actions.push_back(std::make_unique<SetPercussionMapAction>(
+            mixer_, id, std::move(before), std::move(after)));
+    }
+  } else if (playAsTarget.has_value()) {
+    auto before = strip->snapshotPercussionMap();
+    auto after = keepingPlayAs(before, *playAsTarget);
+    if (!samePerc(before, after))
+      actions.push_back(std::make_unique<SetPercussionMapAction>(
+          mixer_, layerId, std::move(before), std::move(after)));
+  }
+
+  if (midiChannelTarget.has_value() && strip->pluginMidiChannel() != *midiChannelTarget) {
+    actions.push_back(std::make_unique<SetPluginMidiChannelAction>(
+        mixer_, layerId, strip->pluginMidiChannel(), *midiChannelTarget));
+  }
+
+  if (programTarget.has_value() && *programTarget != beforeProgram.index) {
+    const auto now = juce::Time::getMillisecondCounter();
+    processPluginChangeNotifications(shouldSuppressPluginChanges(now));
+    actions.push_back(std::make_unique<SetPluginProgramAction>(
+        mixer_, layerId, strip->pluginUid, std::move(beforeProgram), *programTarget,
+        [this](const juce::String &id) { pluginProgramApplied(id); }));
+  }
+
+  if (balanceTarget.has_value() && strip->audioEngine().balance() != *balanceTarget) {
+    actions.push_back(std::make_unique<SetBalanceAction>(
+        mixer_, layerId, false, strip->audioEngine().balance(), *balanceTarget));
+  }
+
+  if (actions.empty())
+    return Response::success(agentLayerResult(layerId, false));
+
+  std::unique_ptr<UndoableAction> combined =
+      actions.size() == 1
+          ? std::move(actions.front())
+          : std::make_unique<CompoundAction>("Configure layer", std::move(actions));
+  const bool changed = undoManager_.perform(std::move(combined));
+  if (changed) {
+    agentMixerChanged();
+    pushLibraryLayerStatus();
+  }
+  return Response::success(agentLayerResult(layerId, changed));
+}
+
+AgentControlServer::Response MainComponent::agentSetLibraryActive(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto library = text(params, "library");
+  if (library.isEmpty())
+    return Response::failure("library is required");
+  if (!params.hasProperty("active") || !params["active"].isBool())
+    return Response::failure("active must be a boolean");
+  const bool active = static_cast<bool>(params["active"]);
+
+  int matchingLayers = 0;
+  bool anyDiffers = false;
+  for (const auto *strip : mixer_.getAllStrips()) {
+    if (strip->library != library)
+      continue;
+    ++matchingLayers;
+    if (strip->isActive() != active)
+      anyDiffers = true;
+  }
+  if (matchingLayers == 0)
+    return Response::failure("No layers found for library: " + library);
+
+  bool changed = false;
+  if (anyDiffers) {
+    changed = undoManager_.perform(
+        std::make_unique<ToggleLibraryActiveAction>(mixer_, library, active));
+    if (changed)
+      agentMixerChanged();
+  }
+  return Response::success(object({{"changed", changed},
+                                   {"library", library},
+                                   {"active", active},
+                                   {"affectedLayers", matchingLayers},
+                                   {"status", agentStatus()}}));
+}
+
+// ── Buses, sends & inserts ───────────────────────────────────────────────
+
+juce::String MainComponent::resolveAgentChairKey(const juce::String &id) {
+  if (id.isEmpty())
+    return {};
+  for (const auto *chair : mixer_.getAllChairBuses())
+    if (chair->id == id || chair->chairKey == id)
+      return chair->chairKey;
+  for (const auto *strip : mixer_.getAllStrips())
+    if (strip->id == id || strip->chairId == id)
+      return MixerModel::chairBusKey(*strip);
+  return {};
+}
+
+GroupBus *MainComponent::findExistingAgentChairBus(const juce::String &id) {
+  const auto key = resolveAgentChairKey(id);
+  if (key.isEmpty())
+    return nullptr;
+  for (auto *chair : mixer_.getAllChairBuses())
+    if (chair->chairKey == key)
+      return chair;
+  return nullptr;
+}
+
+AgentControlServer::Response MainComponent::agentCreateGroupBus(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto name = text(params, "name");
+  if (name.isEmpty())
+    return Response::failure("name is required");
+
+  std::vector<juce::String> resolvedChairKeys;
+  if (params.hasProperty("chairIds") && !params["chairIds"].isVoid() &&
+      !params["chairIds"].isUndefined()) {
+    const auto *array = params["chairIds"].getArray();
+    if (!array)
+      return Response::failure("chairIds must be an array");
+    std::set<juce::String> seen;
+    for (const auto &entry : *array) {
+      const auto rawId = entry.toString().trim();
+      const auto key = resolveAgentChairKey(rawId);
+      if (key.isEmpty())
+        return Response::failure("Chair not found: " + rawId);
+      if (seen.insert(key).second)
+        resolvedChairKeys.push_back(key);
+    }
+  }
+
+  std::vector<juce::String> resolvedChairBusIds;
+  resolvedChairBusIds.reserve(resolvedChairKeys.size());
+  for (const auto &key : resolvedChairKeys)
+    if (auto *chair = mixer_.ensureChairBus(key))
+      resolvedChairBusIds.push_back(chair->id);
+
+  auto action = std::make_unique<AddGroupBusAction>(mixer_, name, resolvedChairBusIds);
+  auto *rawAction = action.get();
+  if (!undoManager_.perform(std::move(action)))
+    return Response::failure("Could not create group bus");
+
+  const auto busId = rawAction->busId();
+  agentMixerChanged();
+  const auto *created = mixer_.getGroupBus(busId);
+  return Response::success(object({{"changed", true},
+                                   {"bus", created ? created->toJson() : juce::var()},
+                                   {"status", agentStatus()}}));
+}
+
+AgentControlServer::Response MainComponent::agentUpdateGroupBus(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto busId = text(params, "busId");
+  if (busId.isEmpty())
+    return Response::failure("busId is required");
+
+  GroupBus *bus = mixer_.getGroupBus(busId);
+  juce::String chairKey;
+  if (!bus) {
+    chairKey = resolveAgentChairKey(busId);
+    if (chairKey.isEmpty())
+      return Response::failure("Bus not found: " + busId);
+    bus = findExistingAgentChairBus(chairKey);
+  }
+  const bool isChair = chairKey.isNotEmpty() || (bus && bus->isChairBus());
+  const float maxGainDb = isChair ? 6.0f : 12.0f;
+
+  const auto hasDefined = [&](const char *key) {
+    return params.hasProperty(key) && !params[key].isVoid() && !params[key].isUndefined();
+  };
+  const bool hasName = hasDefined("name");
+  const bool hasGain = hasDefined("gainDb");
+  const bool hasBalance = hasDefined("balance");
+  const bool hasMuted = hasDefined("muted");
+  const bool hasSoloed = hasDefined("soloed");
+  const bool hasIndex = hasDefined("index");
+  if (!hasName && !hasGain && !hasBalance && !hasMuted && !hasSoloed && !hasIndex)
+    return Response::failure("Provide at least one bus field to update");
+
+  std::optional<juce::String> newName;
+  if (hasName) {
+    if (isChair)
+      return Response::failure("Cannot rename a chair bus");
+    const auto n = text(params, "name");
+    if (n.isEmpty())
+      return Response::failure("Bus name cannot be empty");
+    newName = n;
+  }
+
+  std::optional<float> newGain;
+  if (hasGain) {
+    const auto &v = params["gainDb"];
+    if (!v.isDouble() && !v.isInt() && !v.isInt64())
+      return Response::failure("gainDb must be a number");
+    const double g = static_cast<double>(v);
+    if (!std::isfinite(g) || g < -120.0 || g > static_cast<double>(maxGainDb))
+      return Response::failure("gainDb must be between -120 and " + juce::String(maxGainDb, 0));
+    newGain = static_cast<float>(g);
+  }
+
+  std::optional<float> newBalance;
+  if (hasBalance) {
+    const auto &v = params["balance"];
+    if (!v.isDouble() && !v.isInt() && !v.isInt64())
+      return Response::failure("balance must be a number between -1 and 1");
+    const double b = static_cast<double>(v);
+    if (!std::isfinite(b) || b < -1.0 || b > 1.0)
+      return Response::failure("balance must be between -1 and 1");
+    newBalance = static_cast<float>(b);
+  }
+
+  std::optional<bool> newMuted;
+  if (hasMuted) {
+    if (!params["muted"].isBool())
+      return Response::failure("muted must be a boolean");
+    newMuted = static_cast<bool>(params["muted"]);
+  }
+
+  std::optional<bool> newSoloed;
+  if (hasSoloed) {
+    if (!params["soloed"].isBool())
+      return Response::failure("soloed must be a boolean");
+    newSoloed = static_cast<bool>(params["soloed"]);
+  }
+
+  std::optional<int> newIndex;
+  int oldIndex = -1;
+  if (hasIndex) {
+    if (isChair)
+      return Response::failure("Cannot reorder a chair bus");
+    const auto &v = params["index"];
+    if (!v.isInt() && !v.isInt64())
+      return Response::failure("index must be an integer");
+    const int idx = static_cast<int>(v);
+    const int count = static_cast<int>(mixer_.getAllGroupBuses().size());
+    oldIndex = mixer_.groupBusIndex(bus->id);
+    if (oldIndex < 0 || idx < 0 || idx >= count)
+      return Response::failure("index out of range (0.." + juce::String(std::max(0, count - 1)) + ")");
+    newIndex = idx;
+  }
+
+  if (!bus)
+    bus = mixer_.ensureChairBus(chairKey);
+
+  std::vector<std::unique_ptr<UndoableAction>> actions;
+  if (newName.has_value() && *newName != bus->name)
+    actions.push_back(std::make_unique<RenameGroupBusAction>(mixer_, bus->id, bus->name, *newName));
+  if (newGain.has_value() && *newGain != bus->gainDb())
+    actions.push_back(std::make_unique<SetGroupBusGainAction>(mixer_, bus->id, bus->gainDb(), *newGain));
+  if (newBalance.has_value() && *newBalance != bus->audioEngine().balance())
+    actions.push_back(std::make_unique<SetBalanceAction>(
+        mixer_, bus->id, true, bus->audioEngine().balance(), *newBalance));
+  if (newMuted.has_value() && *newMuted != bus->isMuted())
+    actions.push_back(std::make_unique<SetGroupBusMuteAction>(mixer_, bus->id, bus->isMuted(), *newMuted));
+  if (newSoloed.has_value() && *newSoloed != bus->isSoloed())
+    actions.push_back(std::make_unique<SetGroupBusSoloAction>(mixer_, bus->id, bus->isSoloed(), *newSoloed));
+  if (newIndex.has_value() && *newIndex != oldIndex)
+    actions.push_back(std::make_unique<MoveGroupBusAction>(mixer_, bus->id, oldIndex, *newIndex));
+
+  bool changed = false;
+  if (!actions.empty()) {
+    std::unique_ptr<UndoableAction> combined =
+        actions.size() == 1
+            ? std::move(actions.front())
+            : std::make_unique<CompoundAction>("Update bus", std::move(actions));
+    changed = undoManager_.perform(std::move(combined));
+    if (changed)
+      agentMixerChanged();
+  }
+  const auto *updated = mixer_.getGroupBus(bus->id);
+  return Response::success(object({{"changed", changed},
+                                   {"bus", updated ? updated->toJson() : juce::var()},
+                                   {"status", agentStatus()}}));
+}
+
+AgentControlServer::Response MainComponent::agentDeleteGroupBus(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto busId = text(params, "busId");
+  if (busId.isEmpty())
+    return Response::failure("busId is required");
+  if (!mixer_.isAudioBus(busId))
+    return Response::failure("Audio group bus not found: " + busId);
+
+  if (!undoManager_.perform(std::make_unique<RemoveGroupBusAction>(mixer_, busId)))
+    return Response::failure("Could not delete group bus: " + busId);
+  agentMixerChanged();
+  return Response::success(object({{"changed", true},
+                                   {"busId", busId},
+                                   {"status", agentStatus()}}));
+}
+
+AgentControlServer::Response MainComponent::agentSetChairOutput(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto *array = params["chairIds"].getArray();
+  if (!array || array->isEmpty())
+    return Response::failure("chairIds must be a non-empty array");
+  if (!params.hasProperty("busId") || !params["busId"].isString())
+    return Response::failure("busId must be a string (empty string for Master)");
+  const auto busId = params["busId"].toString().trim();
+  if (busId.isNotEmpty() && !mixer_.isAudioBus(busId))
+    return Response::failure("Audio group bus not found: " + busId);
+
+  std::set<juce::String> seen;
+  std::vector<juce::String> resolvedChairKeys;
+  for (const auto &entry : *array) {
+    const auto rawId = entry.toString().trim();
+    const auto key = resolveAgentChairKey(rawId);
+    if (key.isEmpty())
+      return Response::failure("Chair not found: " + rawId);
+    if (seen.insert(key).second)
+      resolvedChairKeys.push_back(key);
+  }
+
+  std::vector<juce::String> chairBusIds;
+  std::vector<SetGroupStripOutputAction::PreviousOutput> previousOutputs;
+  for (const auto &key : resolvedChairKeys) {
+    auto *chair = mixer_.ensureChairBus(key);
+    chairBusIds.push_back(chair->id);
+    if (chair->directOutputBusId != busId)
+      previousOutputs.push_back({chair->id, chair->directOutputBusId});
+  }
+
+  bool changed = false;
+  if (!previousOutputs.empty()) {
+    changed = undoManager_.perform(
+        std::make_unique<SetGroupStripOutputAction>(mixer_, std::move(previousOutputs), busId));
+    if (changed)
+      agentMixerChanged();
+  }
+  juce::Array<juce::var> updatedBuses;
+  for (const auto &id : chairBusIds)
+    if (const auto *chair = mixer_.getGroupBus(id))
+      updatedBuses.add(chair->toJson());
+  return Response::success(object({{"changed", changed},
+                                   {"busId", busId},
+                                   {"chairBuses", juce::var(updatedBuses)},
+                                   {"status", agentStatus()}}));
+}
+
+AgentControlServer::Response MainComponent::agentAddChairSend(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto chairId = text(params, "chairId");
+  const auto busId = text(params, "busId");
+  if (chairId.isEmpty())
+    return Response::failure("chairId is required");
+  if (busId.isEmpty() || !mixer_.isAudioBus(busId))
+    return Response::failure("Audio group bus not found: " + busId);
+  const auto chairKey = resolveAgentChairKey(chairId);
+  if (chairKey.isEmpty())
+    return Response::failure("Chair not found: " + chairId);
+  if (const auto *existing = findExistingAgentChairBus(chairKey)) {
+    if (std::any_of(existing->sends.begin(), existing->sends.end(),
+                    [&](const AudioSend &s) { return s.busId == busId; }))
+      return Response::failure("Chair already has a send to bus: " + busId);
+  }
+
+  AudioSend send{juce::Uuid().toString(), busId, -12.0f, true, false, false};
+  if (params.hasProperty("gainDb") && !params["gainDb"].isVoid() && !params["gainDb"].isUndefined()) {
+    const auto &v = params["gainDb"];
+    if (!v.isDouble() && !v.isInt() && !v.isInt64())
+      return Response::failure("gainDb must be a number between -120 and 12");
+    const double g = static_cast<double>(v);
+    if (!std::isfinite(g) || g < -120.0 || g > 12.0)
+      return Response::failure("gainDb must be between -120 and 12");
+    send.gainDb = static_cast<float>(g);
+  }
+  if (params.hasProperty("enabled") && !params["enabled"].isVoid() && !params["enabled"].isUndefined()) {
+    if (!params["enabled"].isBool())
+      return Response::failure("enabled must be a boolean");
+    send.enabled = static_cast<bool>(params["enabled"]);
+  }
+  if (params.hasProperty("preFader") && !params["preFader"].isVoid() && !params["preFader"].isUndefined()) {
+    if (!params["preFader"].isBool())
+      return Response::failure("preFader must be a boolean");
+    send.preFader = static_cast<bool>(params["preFader"]);
+  }
+  if (params.hasProperty("showOnStrip") && !params["showOnStrip"].isVoid() &&
+      !params["showOnStrip"].isUndefined()) {
+    if (!params["showOnStrip"].isBool())
+      return Response::failure("showOnStrip must be a boolean");
+    send.showOnStrip = static_cast<bool>(params["showOnStrip"]);
+  }
+
+  auto *chair = mixer_.ensureChairBus(chairKey);
+  auto after = chair->sends;
+  const auto sendId = send.id;
+  after.push_back(std::move(send));
+  if (!undoManager_.perform(std::make_unique<SetChairBusSendsAction>(
+          mixer_, chair->id, chair->sends, std::move(after))))
+    return Response::failure("Could not add send");
+
+  agentMixerChanged();
+  return Response::success(object({{"changed", true},
+                                   {"sendId", sendId},
+                                   {"chairBus", chair->toJson()},
+                                   {"status", agentStatus()}}));
+}
+
+AgentControlServer::Response MainComponent::agentUpdateChairSend(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto chairId = text(params, "chairId");
+  const auto sendId = text(params, "sendId");
+  if (chairId.isEmpty())
+    return Response::failure("chairId is required");
+  if (sendId.isEmpty())
+    return Response::failure("sendId is required");
+  auto *chair = findExistingAgentChairBus(chairId);
+  if (!chair)
+    return Response::failure("Chair not found: " + chairId);
+
+  auto after = chair->sends;
+  auto found = std::find_if(after.begin(), after.end(),
+                            [&](const AudioSend &s) { return s.id == sendId; });
+  if (found == after.end())
+    return Response::failure("Send not found: " + sendId);
+
+  const auto hasDefined = [&](const char *key) {
+    return params.hasProperty(key) && !params[key].isVoid() && !params[key].isUndefined();
+  };
+  bool anyProvided = false;
+  if (hasDefined("busId")) {
+    const auto busId = text(params, "busId");
+    if (busId.isEmpty() || !mixer_.isAudioBus(busId))
+      return Response::failure("Audio group bus not found: " + busId);
+    if (std::any_of(after.begin(), after.end(),
+                    [&](const AudioSend &s) { return s.id != sendId && s.busId == busId; }))
+      return Response::failure("Chair already has a send to bus: " + busId);
+    found->busId = busId;
+    anyProvided = true;
+  }
+  if (hasDefined("gainDb")) {
+    const auto &v = params["gainDb"];
+    if (!v.isDouble() && !v.isInt() && !v.isInt64())
+      return Response::failure("gainDb must be a number between -120 and 12");
+    const double g = static_cast<double>(v);
+    if (!std::isfinite(g) || g < -120.0 || g > 12.0)
+      return Response::failure("gainDb must be between -120 and 12");
+    found->gainDb = static_cast<float>(g);
+    anyProvided = true;
+  }
+  if (hasDefined("enabled")) {
+    if (!params["enabled"].isBool())
+      return Response::failure("enabled must be a boolean");
+    found->enabled = static_cast<bool>(params["enabled"]);
+    anyProvided = true;
+  }
+  if (hasDefined("preFader")) {
+    if (!params["preFader"].isBool())
+      return Response::failure("preFader must be a boolean");
+    found->preFader = static_cast<bool>(params["preFader"]);
+    anyProvided = true;
+  }
+  if (hasDefined("showOnStrip")) {
+    if (!params["showOnStrip"].isBool())
+      return Response::failure("showOnStrip must be a boolean");
+    found->showOnStrip = static_cast<bool>(params["showOnStrip"]);
+    anyProvided = true;
+  }
+  if (!anyProvided)
+    return Response::failure("Provide at least one send field to update");
+
+  bool changed = false;
+  if (after != chair->sends) {
+    changed = undoManager_.perform(std::make_unique<SetChairBusSendsAction>(
+        mixer_, chair->id, chair->sends, std::move(after)));
+    if (changed)
+      agentMixerChanged();
+  }
+  return Response::success(object({{"changed", changed},
+                                   {"sendId", sendId},
+                                   {"chairBus", chair->toJson()},
+                                   {"status", agentStatus()}}));
+}
+
+AgentControlServer::Response MainComponent::agentRemoveChairSend(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  const auto chairId = text(params, "chairId");
+  const auto sendId = text(params, "sendId");
+  if (chairId.isEmpty())
+    return Response::failure("chairId is required");
+  if (sendId.isEmpty())
+    return Response::failure("sendId is required");
+  auto *chair = findExistingAgentChairBus(chairId);
+  if (!chair)
+    return Response::failure("Chair not found: " + chairId);
+
+  auto after = chair->sends;
+  const auto beforeSize = after.size();
+  after.erase(std::remove_if(after.begin(), after.end(),
+                             [&](const AudioSend &s) { return s.id == sendId; }),
+              after.end());
+  if (after.size() == beforeSize)
+    return Response::failure("Send not found: " + sendId);
+
+  if (!undoManager_.perform(std::make_unique<SetChairBusSendsAction>(
+          mixer_, chair->id, chair->sends, std::move(after))))
+    return Response::failure("Could not remove send");
+
+  agentMixerChanged();
+  return Response::success(object({{"changed", true},
+                                   {"sendId", sendId},
+                                   {"chairBus", chair->toJson()},
+                                   {"status", agentStatus()}}));
+}
+
+AgentControlServer::Response MainComponent::agentAddInsert(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  juce::String targetError;
+  const auto target = agent::parseInsertTarget(params, true, targetError);
+  if (!target)
+    return Response::failure(targetError);
+  if (!params.hasProperty("pluginUid") ||
+      !(params["pluginUid"].isInt() || params["pluginUid"].isInt64()))
+    return Response::failure("pluginUid must be an integer");
+  const int pluginUid = static_cast<int>(params["pluginUid"]);
+
+  std::optional<juce::PluginDescription> effectDescription;
+  bool foundPlugin = false;
+  for (const auto &description : pluginScanner_.getKnownPluginList().getTypes()) {
+    if (description.uniqueId != pluginUid)
+      continue;
+    foundPlugin = true;
+    if (PluginCompatibility::fromDescription(description, PluginSlotRole::effect).compatible)
+      effectDescription = description;
+    break;
+  }
+  if (!foundPlugin)
+    return Response::failure("Plug-in not found: " + juce::String(pluginUid));
+  if (!effectDescription)
+    return Response::failure("Plug-in " + juce::String(pluginUid) +
+                             " is not a compatible audio effect");
+
+  const auto position =
+      target->position == agent::InsertPosition::post ? StripInsertPosition::postFader
+                                                      : StripInsertPosition::preFader;
+
+  if (target->kind == agent::InsertTargetKind::layer) {
+    auto *strip = mixer_.getStrip(target->targetId);
+    if (!strip)
+      return Response::failure("Layer not found: " + target->targetId);
+    auto action = std::make_unique<AddStripInsertAction>(
+        mixer_, strip->id, *effectDescription, position);
+    const auto slotId = action->slotId();
+    if (!undoManager_.perform(std::move(action)))
+      return Response::failure("Could not add insert to layer");
+    agentMixerChanged();
+    return Response::success(object({{"changed", true},
+                                     {"slotId", slotId},
+                                     {"audio", strip->audioEngine().toJson()},
+                                     {"status", agentStatus()}}));
+  }
+
+  if (target->kind == agent::InsertTargetKind::bus) {
+    auto *bus = mixer_.getGroupBus(target->targetId);
+    if (!bus) {
+      const auto chairKey = resolveAgentChairKey(target->targetId);
+      if (chairKey.isNotEmpty())
+        bus = mixer_.ensureChairBus(chairKey);
+    }
+    if (!bus)
+      return Response::failure("Bus not found: " + target->targetId);
+    auto action = std::make_unique<AddGroupBusInsertAction>(
+        mixer_, bus->id, *effectDescription, position);
+    const auto slotId = action->slotId();
+    if (!undoManager_.perform(std::move(action)))
+      return Response::failure("Could not add insert to bus");
+    agentMixerChanged();
+    return Response::success(object({{"changed", true},
+                                     {"slotId", slotId},
+                                     {"bus", bus->toJson()},
+                                     {"status", agentStatus()}}));
+  }
+
+  auto action = std::make_unique<AddMasterInsertAction>(mixer_, *effectDescription);
+  const auto slotId = action->slotId();
+  if (!undoManager_.perform(std::move(action)))
+    return Response::failure("Could not add insert to Master");
+  agentMixerChanged();
+  return Response::success(object({{"changed", true},
+                                   {"slotId", slotId},
+                                   {"master", mixer_.masterAudio().toJson()},
+                                   {"status", agentStatus()}}));
+}
+
+AgentControlServer::Response MainComponent::agentUpdateInsert(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  juce::String targetError;
+  const auto target = agent::parseInsertTarget(params, true, targetError);
+  if (!target)
+    return Response::failure(targetError);
+  const auto slotId = text(params, "slotId");
+  if (slotId.isEmpty())
+    return Response::failure("slotId is required");
+
+  std::optional<bool> bypassed;
+  if (params.hasProperty("bypassed") && !params["bypassed"].isVoid() &&
+      !params["bypassed"].isUndefined()) {
+    if (!params["bypassed"].isBool())
+      return Response::failure("bypassed must be a boolean");
+    bypassed = static_cast<bool>(params["bypassed"]);
+  }
+  std::optional<int> requestedIndex;
+  if (params.hasProperty("index") && !params["index"].isVoid() && !params["index"].isUndefined()) {
+    if (!params["index"].isInt() && !params["index"].isInt64())
+      return Response::failure("index must be a non-negative integer");
+    requestedIndex = static_cast<int>(params["index"]);
+  }
+  if (!bypassed.has_value() && !target->position.has_value() && !requestedIndex.has_value())
+    return Response::failure("Provide bypassed, position, or index");
+
+  auto updateRack = [&](StripAudioEngine &engine, bool isBus, const juce::String &ownerId,
+                        juce::var &updatedState, juce::String &err) -> std::optional<bool> {
+    const auto oldPosition = engine.positionOf(slotId);
+    const auto snapshot = engine.snapshot(slotId, false);
+    if (!oldPosition || !snapshot) {
+      err = "Insert slot not found: " + slotId;
+      return std::nullopt;
+    }
+    const int oldIndex = engine.indexOf(slotId, *oldPosition);
+    const auto destPosition =
+        target->position.has_value()
+            ? (*target->position == agent::InsertPosition::post ? StripInsertPosition::postFader
+                                                                : StripInsertPosition::preFader)
+            : *oldPosition;
+    const bool wantsMove = target->position.has_value() || requestedIndex.has_value();
+    int destIndex = oldIndex;
+    if (wantsMove) {
+      const bool sameRack = destPosition == *oldPosition;
+      const int maxIndex =
+          sameRack ? std::max(0, engine.insertCount(destPosition) - 1)
+                   : engine.insertCount(destPosition);
+      destIndex = requestedIndex.value_or(sameRack ? oldIndex : maxIndex);
+      if (destIndex < 0 || destIndex > maxIndex) {
+        err = "index out of range (0.." + juce::String(maxIndex) + ")";
+        return std::nullopt;
+      }
+    }
+
+    std::vector<std::unique_ptr<UndoableAction>> actions;
+    if (bypassed.has_value() && *bypassed != snapshot->bypassed) {
+      if (isBus)
+        actions.push_back(std::make_unique<BypassGroupBusInsertAction>(
+            mixer_, ownerId, slotId, snapshot->bypassed, *bypassed));
+      else
+        actions.push_back(std::make_unique<BypassStripInsertAction>(
+            mixer_, ownerId, slotId, snapshot->bypassed, *bypassed));
+    }
+    if (wantsMove && (destPosition != *oldPosition || destIndex != oldIndex)) {
+      if (isBus)
+        actions.push_back(std::make_unique<MoveGroupBusInsertAction>(
+            mixer_, ownerId, slotId, destPosition, destIndex));
+      else
+        actions.push_back(std::make_unique<MoveStripInsertAction>(
+            mixer_, ownerId, slotId, destPosition, destIndex));
+    }
+
+    bool changed = false;
+    if (!actions.empty()) {
+      std::unique_ptr<UndoableAction> combined =
+          actions.size() == 1
+              ? std::move(actions.front())
+              : std::make_unique<CompoundAction>("Update insert", std::move(actions));
+      changed = undoManager_.perform(std::move(combined));
+      if (changed)
+        agentMixerChanged();
+    }
+    updatedState = engine.toJson();
+    return changed;
+  };
+
+  if (target->kind == agent::InsertTargetKind::layer) {
+    auto *strip = mixer_.getStrip(target->targetId);
+    if (!strip)
+      return Response::failure("Layer not found: " + target->targetId);
+    juce::var audioState;
+    juce::String err;
+    const auto changed = updateRack(strip->audioEngine(), false, strip->id, audioState, err);
+    if (!changed)
+      return Response::failure(err);
+    return Response::success(object({{"changed", *changed},
+                                     {"slotId", slotId},
+                                     {"audio", audioState},
+                                     {"status", agentStatus()}}));
+  }
+
+  if (target->kind == agent::InsertTargetKind::bus) {
+    auto *bus = mixer_.getGroupBus(target->targetId);
+    if (!bus)
+      bus = findExistingAgentChairBus(target->targetId);
+    if (!bus)
+      return Response::failure("Bus not found: " + target->targetId);
+    juce::var ignored;
+    juce::String err;
+    const auto changed = updateRack(bus->audioEngine(), true, bus->id, ignored, err);
+    if (!changed)
+      return Response::failure(err);
+    return Response::success(object({{"changed", *changed},
+                                     {"slotId", slotId},
+                                     {"bus", bus->toJson()},
+                                     {"status", agentStatus()}}));
+  }
+
+  auto &master = mixer_.masterAudio();
+  const int oldIndex = master.indexOf(slotId);
+  const auto snapshot = master.snapshot(slotId, false);
+  if (oldIndex < 0 || !snapshot)
+    return Response::failure("Insert slot not found on Master: " + slotId);
+  if (requestedIndex.has_value() &&
+      (*requestedIndex < 0 || *requestedIndex >= master.insertCount()))
+    return Response::failure("index out of range (0.." +
+                             juce::String(std::max(0, master.insertCount() - 1)) + ")");
+
+  std::vector<std::unique_ptr<UndoableAction>> actions;
+  if (bypassed.has_value() && *bypassed != snapshot->bypassed)
+    actions.push_back(std::make_unique<BypassMasterInsertAction>(
+        mixer_, slotId, snapshot->bypassed, *bypassed));
+  if (requestedIndex.has_value() && *requestedIndex != oldIndex)
+    actions.push_back(std::make_unique<MoveMasterInsertAction>(mixer_, slotId, *requestedIndex));
+
+  bool changed = false;
+  if (!actions.empty()) {
+    std::unique_ptr<UndoableAction> combined =
+        actions.size() == 1
+            ? std::move(actions.front())
+            : std::make_unique<CompoundAction>("Update Master insert", std::move(actions));
+    changed = undoManager_.perform(std::move(combined));
+    if (changed)
+      agentMixerChanged();
+  }
+  return Response::success(object({{"changed", changed},
+                                   {"slotId", slotId},
+                                   {"master", master.toJson()},
+                                   {"status", agentStatus()}}));
+}
+
+AgentControlServer::Response MainComponent::agentRemoveInsert(const juce::var &params) {
+  if (const auto blocked = agentSetupBlocker(false); blocked.isNotEmpty())
+    return Response::failure(blocked);
+  juce::String targetError;
+  const auto target = agent::parseInsertTarget(params, false, targetError);
+  if (!target)
+    return Response::failure(targetError);
+  const auto slotId = text(params, "slotId");
+  if (slotId.isEmpty())
+    return Response::failure("slotId is required");
+
+  if (target->kind == agent::InsertTargetKind::layer) {
+    auto *strip = mixer_.getStrip(target->targetId);
+    if (!strip)
+      return Response::failure("Layer not found: " + target->targetId);
+    if (!strip->audioEngine().positionOf(slotId))
+      return Response::failure("Insert slot not found: " + slotId);
+    if (!undoManager_.perform(std::make_unique<RemoveStripInsertAction>(mixer_, strip->id, slotId)))
+      return Response::failure("Could not remove insert from layer");
+    agentMixerChanged();
+    return Response::success(object({{"changed", true},
+                                     {"slotId", slotId},
+                                     {"audio", strip->audioEngine().toJson()},
+                                     {"status", agentStatus()}}));
+  }
+
+  if (target->kind == agent::InsertTargetKind::bus) {
+    auto *bus = mixer_.getGroupBus(target->targetId);
+    if (!bus)
+      bus = findExistingAgentChairBus(target->targetId);
+    if (!bus)
+      return Response::failure("Bus not found: " + target->targetId);
+    if (!bus->audioEngine().positionOf(slotId))
+      return Response::failure("Insert slot not found: " + slotId);
+    if (!undoManager_.perform(std::make_unique<RemoveGroupBusInsertAction>(mixer_, bus->id, slotId)))
+      return Response::failure("Could not remove insert from bus");
+    agentMixerChanged();
+    return Response::success(object({{"changed", true},
+                                     {"slotId", slotId},
+                                     {"bus", bus->toJson()},
+                                     {"status", agentStatus()}}));
+  }
+
+  if (mixer_.masterAudio().indexOf(slotId) < 0)
+    return Response::failure("Insert slot not found on Master: " + slotId);
+  if (!undoManager_.perform(std::make_unique<RemoveMasterInsertAction>(mixer_, slotId)))
+    return Response::failure("Could not remove insert from Master");
+  agentMixerChanged();
+  return Response::success(object({{"changed", true},
+                                   {"slotId", slotId},
+                                   {"master", mixer_.masterAudio().toJson()},
+                                   {"status", agentStatus()}}));
 }
 
 } // namespace fiddle
