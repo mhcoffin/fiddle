@@ -1302,6 +1302,33 @@ try {
     await busDetails.getByRole("button", { name: "Delete bus", exact: true }).click();
     assert.deepEqual(await page.evaluate(() => window.fixtureMessages.at(-1)), { type: "removeGroupBus", payload: [detailsBusId] });
     assert.equal(await page.getByRole("dialog", { name: /^Bus details for/ }).count(), 0);
+    // Metronome warning pill stays hidden when idle/receiving, opens setup guidance when missing,
+    // closes on Escape, auto-clears on receiving, and dispatches dismissMetronomeWarning on Dismiss.
+    const noMetronomePill = page.getByRole("button", { name: /No metronome/ });
+    assert.equal(await noMetronomePill.count(), 0, "hidden when idle");
+    await page.evaluate(() => window.__dispatchFromCpp({ type: "setMetronomeStatus", data: { status: "receiving", dismissed: false } }));
+    assert.equal(await noMetronomePill.count(), 0, "hidden when receiving beats");
+    await page.evaluate(() => window.__dispatchFromCpp({ type: "setMetronomeStatus", data: { status: "missing", dismissed: false } }));
+    await noMetronomePill.waitFor({ state: "visible" });
+    await noMetronomePill.click();
+    const metronomePopover = page.getByRole("dialog", { name: "No metronome beats from Dorico", exact: true });
+    await metronomePopover.waitFor({ state: "visible" });
+    assert.match(await metronomePopover.innerText(), /Set Click Routing/);
+    assert.match(await metronomePopover.innerText(), /Port 1, Channel 1/);
+    assert.match(await metronomePopover.innerText(), /metronome click button/);
+    if (process.env.FIDDLE_LAYOUT_SCREENSHOT_DIR)
+        await page.screenshot({ path: path.join(process.env.FIDDLE_LAYOUT_SCREENSHOT_DIR, "metronome-warning.png") });
+    await page.keyboard.press("Escape");
+    assert.equal(await metronomePopover.count(), 0, "Escape closes metronome popover");
+    await noMetronomePill.click();
+    await metronomePopover.getByRole("button", { name: "Dismiss", exact: true }).click();
+    assert.deepEqual(await page.evaluate(() => window.fixtureMessages.at(-1)), { type: "dismissMetronomeWarning", payload: [] });
+    assert.equal(await noMetronomePill.count(), 0, "Dismiss hides pill immediately");
+    // Re-appearing after missing again auto-clears when beats start arriving.
+    await page.evaluate(() => window.__dispatchFromCpp({ type: "setMetronomeStatus", data: { status: "missing", dismissed: false } }));
+    await noMetronomePill.waitFor({ state: "visible" });
+    await page.evaluate(() => window.__dispatchFromCpp({ type: "setMetronomeStatus", data: { status: "receiving", dismissed: false } }));
+    assert.equal(await noMetronomePill.count(), 0, "receiving beats clears pill");
     await page.getByRole("button", { name: "Audio performance", exact: true }).click();
     assert.ok(await page.evaluate(() => window.fixtureMessages.some(m => m.type === "showView" && m.payload[0] === "audio-performance")));
     assert.equal(await page.getByRole("dialog", { name: "Audio performance", exact: true }).count(), 0);

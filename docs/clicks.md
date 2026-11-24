@@ -36,6 +36,12 @@ plugin passes the click on before the other events there
 trace of a 2026-11-22 playthrough found every on-beat note at exactly its
 click's position, and the click already received in every case.
 
+If Dorico plays back for a couple of seconds without sending any click beats
+(`MetronomeHealthTracker`), the main mixer toolbar displays an amber **No
+metronome** pill next to the CPU meter with the two Dorico setup steps and a
+**Dismiss** option. Auditioning notes in Write mode does not trigger it, and it
+clears automatically as soon as click beats arrive.
+
 
 
 ## 4/4

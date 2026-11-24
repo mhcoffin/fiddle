@@ -8,6 +8,7 @@
 #include <functional>
 #include <iostream>
 #include <chrono>
+#include <mutex>
 
 namespace fiddle {
 
@@ -261,5 +262,141 @@ private:
   std::atomic<uint64_t> lastBeatTimeMs_{0};
 };
 
+/**
+ * Tracks whether Dorico is sending metronome beats during real transport
+ * playback (never triggered by Write-mode note auditioning).
+ *
+ * Safe to call from the TCP MIDI receive thread and the JUCE message thread.
+ * Must NOT be called from the realtime audio thread.
+ */
+class MetronomeHealthTracker {
+public:
+  enum class Status { Idle, Receiving, Missing };
+
+  struct Snapshot {
+    Status status = Status::Idle;
+    bool dismissed = false;
+
+    bool operator==(const Snapshot &other) const {
+      return status == other.status && dismissed == other.dismissed;
+    }
+    const char *statusString() const {
+      switch (status) {
+        case Status::Receiving: return "receiving";
+        case Status::Missing: return "missing";
+        case Status::Idle: default: return "idle";
+      }
+    }
+  };
+
+  /// Minimum playback duration before flagging missing clicks.
+  /// Scaled up at slow tempos so a mid-beat start never false-alarms.
+  static constexpr double kMissingAfterNoteMs = 2000.0;
+  static constexpr double kMissingSilentPlaybackMs = 3000.0;
+  static constexpr double kMaxNoteThresholdMs = 6000.0;
+  static constexpr double kMaxSilentThresholdMs = 8000.0;
+
+  void onTransportStart(double nowMs) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    transportActive_ = true;
+    transportStartMs_ = nowMs;
+    beatSeenInCurrentPlayback_ = false;
+    musicalNoteSeenInCurrentPlayback_ = false;
+  }
+
+  /// Evaluates the missing-click threshold before stopping so a playthrough
+  /// that ends just after the grace window still flags Missing.
+  bool onTransportStop(double nowMs, double bpm = 0.0) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const bool changed = evaluateMissingLocked(nowMs, bpm);
+    transportActive_ = false;
+    return changed;
+  }
+
+  /// Record a metronome beat arriving on the reserved click channel.
+  /// Auto-clears Missing and any prior dismissal.
+  bool onBeat() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    beatSeenInCurrentPlayback_ = true;
+    const Snapshot before{status_, dismissed_};
+    status_ = Status::Receiving;
+    dismissed_ = false;
+    return !(Snapshot{status_, dismissed_} == before);
+  }
+
+  /// Record a musical note started (ignored outside transport playback so
+  /// Write-mode auditioning never triggers missing-click warnings).
+  void onMusicalNote() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (transportActive_)
+      musicalNoteSeenInCurrentPlayback_ = true;
+  }
+
+  /// Periodic message-thread check while transport is active.
+  bool tick(double nowMs, double bpm = 0.0) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return evaluateMissingLocked(nowMs, bpm);
+  }
+
+  bool dismiss() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (status_ != Status::Missing || dismissed_)
+      return false;
+    dismissed_ = true;
+    return true;
+  }
+
+  bool reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const Snapshot before{status_, dismissed_};
+    status_ = Status::Idle;
+    dismissed_ = false;
+    transportActive_ = false;
+    transportStartMs_ = 0.0;
+    beatSeenInCurrentPlayback_ = false;
+    musicalNoteSeenInCurrentPlayback_ = false;
+    return !(Snapshot{status_, dismissed_} == before);
+  }
+
+  Snapshot snapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {status_, dismissed_};
+  }
+
+private:
+  bool evaluateMissingLocked(double nowMs, double bpm) {
+    if (!transportActive_ || beatSeenInCurrentPlayback_)
+      return false;
+    const double elapsedMs = nowMs - transportStartMs_;
+    if (elapsedMs < 0.0)
+      return false;
+    // ProcessContext::tempo is in quarter notes per minute, while Dorico
+    // clicks the beat unit (e.g. half notes in 2/2, dotted quarters in 6/8),
+    // so give 2.5x / 3x quarter-note headroom at slow tempos.
+    const double beatMs = (bpm > 0.0) ? (60000.0 / bpm) : 0.0;
+    const double noteThreshold =
+        std::clamp(std::max(kMissingAfterNoteMs, beatMs * 2.5),
+                   kMissingAfterNoteMs, kMaxNoteThresholdMs);
+    const double silentThreshold =
+        std::clamp(std::max(kMissingSilentPlaybackMs, beatMs * 3.0),
+                   kMissingSilentPlaybackMs, kMaxSilentThresholdMs);
+    const double threshold =
+        musicalNoteSeenInCurrentPlayback_ ? noteThreshold : silentThreshold;
+    if (elapsedMs < threshold || status_ == Status::Missing)
+      return false;
+    status_ = Status::Missing;
+    return true;
+  }
+
+  mutable std::mutex mutex_;
+  Status status_ = Status::Idle;
+  bool dismissed_ = false;
+  bool transportActive_ = false;
+  double transportStartMs_ = 0.0;
+  bool beatSeenInCurrentPlayback_ = false;
+  bool musicalNoteSeenInCurrentPlayback_ = false;
+};
+
 } // namespace fiddle
+
 

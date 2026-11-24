@@ -443,6 +443,7 @@ void MainComponent::initMidiServer() {
                           juce::String((int)n.channel()) + ")");
            subnoteGenerator.onNoteStarted(n);
            scoreTestRecorder_.noteStarted(n);
+           metronomeHealth_.onMusicalNote();
 
            double triggerTimeMs = getDelayedTriggerTimeMs();
            // Route through annotator-aware path.
@@ -623,6 +624,8 @@ void MainComponent::initMidiServer() {
           if (!isTransportStarted_.compare_exchange_strong(expected, true)) {
             return; // Already started, ignore redundant event
           }
+          metronomeHealth_.onTransportStart(
+              juce::Time::getMillisecondCounterHiRes());
           if (auto *renderAhead =
                   renderAheadForMidi_.load(std::memory_order_acquire))
             renderAhead->setTransportActive(true);
@@ -657,6 +660,11 @@ void MainComponent::initMidiServer() {
           bool expected = true;
           if (!isTransportStarted_.compare_exchange_strong(expected, false)) {
             return; // Already stopped, ignore redundant event
+          }
+          if (metronomeHealth_.onTransportStop(
+                  juce::Time::getMillisecondCounterHiRes(),
+                  currentBpm_.load(std::memory_order_relaxed))) {
+            safeCallAsync([this] { pushMetronomeStatus(); });
           }
           if (auto *renderAhead =
                   renderAheadForMidi_.load(std::memory_order_acquire))
@@ -704,6 +712,9 @@ void MainComponent::initMidiServer() {
                                    : event.timestamp_samples();
           int noteNum = (int)event.note_on().note_number();
           metronomeTracker_.onBeat(noteNum, samplePos);
+          if (metronomeHealth_.onBeat()) {
+            safeCallAsync([this] { pushMetronomeStatus(); });
+          }
 
           // Broadcast each beat position to the UI so the Timeline
           // can use actual beat positions for its grid.
@@ -983,6 +994,8 @@ void MainComponent::initMidiServer() {
           mixer_.allNotesOff();
           harmonicService_.onTransportStop();
           metronomeTracker_.reset();
+          if (metronomeHealth_.reset())
+            pushMetronomeStatus();
           if (renderAhead_ && renderAhead_->mixPrintIsArmed()) {
             renderAhead_->stopMixPrint();
             pushMixPrintState("Dorico disconnected while the print was armed");
@@ -2349,6 +2362,8 @@ void MainComponent::restoreDoricoProject(
     const std::string &legacyBranchName,
     const versioning::BranchId &savedBranchId,
     const versioning::VersionId &savedVersionId) {
+  if (metronomeHealth_.reset())
+    pushMetronomeStatus();
   if (!versionStore_ || !projectRestoreReady_) {
     pendingDoricoProject_ =
         DoricoProjectRequest{legacyBranchName, savedBranchId, savedVersionId};
@@ -3257,6 +3272,10 @@ void MainComponent::timerCallback() {
   }
 
   const auto diagnosticsNow = juce::Time::getMillisecondCounterHiRes();
+  if (metronomeHealth_.tick(diagnosticsNow,
+                            currentBpm_.load(std::memory_order_relaxed))) {
+    pushMetronomeStatus();
+  }
   if (diagnosticsNow - lastDiagnosticsPushMs_ >= 250.0) {
     lastDiagnosticsPushMs_ = diagnosticsNow;
     pushAudioDiagnostics();
@@ -4176,6 +4195,7 @@ void MainComponent::setupJsHandlers() {
       broadcastMessage("setConnectionWarning", connectionWarning_);
     if (!restoreReport_.isVoid())
       broadcastMessage("setRestoreReport", restoreReport_);
+    pushMetronomeStatus();
 
     // Push current BPM
     double bpm = currentBpm_.load(std::memory_order_relaxed);
@@ -5713,6 +5733,14 @@ void MainComponent::setupJsHandlers() {
     });
     return;
   });
+  jsRouter_.registerHandler("dismissMetronomeWarning", [this](
+                                                         const juce::var &) {
+    safeCallAsync([this]() {
+      if (metronomeHealth_.dismiss())
+        pushMetronomeStatus();
+    });
+    return;
+  });
   jsRouter_.registerHandler("requestDagHistory",
                             [this](const juce::var &payload) {
                               safeCallAsync([this]() { pushDagHistory(); });
@@ -6478,6 +6506,14 @@ PlaybackTemplateRecord::Status MainComponent::templateStatus() {
 
 void MainComponent::broadcastTemplateDirty() {
   broadcastMessage("setTemplateDirty", templateStatus().toJson());
+}
+
+void MainComponent::pushMetronomeStatus() {
+  const auto snap = metronomeHealth_.snapshot();
+  auto *obj = new juce::DynamicObject();
+  obj->setProperty("status", juce::String(snap.statusString()));
+  obj->setProperty("dismissed", snap.dismissed);
+  broadcastMessage("setMetronomeStatus", juce::var(obj));
 }
 
 } // namespace fiddle

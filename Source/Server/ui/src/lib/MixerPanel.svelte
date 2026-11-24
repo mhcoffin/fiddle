@@ -6,6 +6,7 @@
     import { dispatchCpp, onFromCpp } from "./ipc.js";
     import BranchSelector from "./BranchSelector.svelte";
     import AudioDiagnostics from "./AudioDiagnostics.svelte";
+    import MetronomeWarning from "./MetronomeWarning.svelte";
     import ToolbarMenu from "./ToolbarMenu.svelte";
     import { parseMixerMeters } from "./mixerMeters.js";
     import MasterAudioPanel from "./MasterAudioPanel.svelte";
@@ -1694,6 +1695,7 @@ groupMasters = Object.fromEntries((state.lockedChairIds || []).map(id => [id, { 
             {/if}
         </div>
         <div class="toolbar-right">
+            <MetronomeWarning />
             <AudioDiagnostics />
             <ToolbarMenu label="View">
                 {#snippet children(close)}

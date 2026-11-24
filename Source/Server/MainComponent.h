@@ -223,6 +223,8 @@ private:
   /// Metronome-based tempo tracker.  Derives BPM and time signature from
   /// Dorico's click track routed to the reserved channel (port 0, channel 0).
   MetronomeTempoTracker metronomeTracker_;
+  MetronomeHealthTracker metronomeHealth_;
+  void pushMetronomeStatus();
 
   /// The reserved MIDI slot for the metronome click (flatIndex 0).
   /// Port/channel are 0-based; Dorico's protobuf channel field is 1-based,

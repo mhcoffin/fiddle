@@ -2636,6 +2636,75 @@ void testMetronomeTempoTrackerSnapWindow() {
   REQUIRE(tracker.getProminenceAt(25000) == fiddle::MetronomeTempoTracker::kProminenceMedium);
 }
 
+void testMetronomeHealthTracker() {
+  using Health = fiddle::MetronomeHealthTracker;
+  Health health;
+  REQUIRE(health.snapshot().status == Health::Status::Idle);
+  REQUIRE(!health.snapshot().dismissed);
+
+  // Auditioning notes in Write mode (transport stopped) never triggers Missing.
+  health.onMusicalNote();
+  REQUIRE(!health.tick(10000.0, 120.0));
+  REQUIRE(health.snapshot().status == Health::Status::Idle);
+
+  // Normal playback with a click transitions to Receiving and stays there after Stop.
+  health.onTransportStart(1000.0);
+  REQUIRE(health.onBeat());
+  REQUIRE(!health.onBeat()); // repeated beats don't spam status updates
+  REQUIRE(health.snapshot().status == Health::Status::Receiving);
+  REQUIRE(!health.tick(5000.0, 120.0));
+  REQUIRE(!health.onTransportStop(5000.0, 120.0));
+  REQUIRE(health.snapshot().status == Health::Status::Receiving);
+
+  // Short Play/Stop tap without clicks doesn't false-alarm.
+  health.reset();
+  health.onTransportStart(1000.0);
+  health.onMusicalNote();
+  REQUIRE(!health.onTransportStop(1800.0, 120.0));
+  REQUIRE(health.snapshot().status == Health::Status::Idle);
+
+  // Playback with musical notes flags Missing at 2s (120 BPM) and persists after Stop.
+  health.onTransportStart(2000.0);
+  health.onMusicalNote();
+  REQUIRE(!health.tick(3999.0, 120.0));
+  REQUIRE(health.tick(4000.0, 120.0));
+  REQUIRE(health.snapshot().status == Health::Status::Missing);
+  REQUIRE(!health.onTransportStop(4500.0, 120.0));
+  REQUIRE(health.snapshot().status == Health::Status::Missing);
+
+  // Dismiss hides the warning across further click-less playbacks.
+  REQUIRE(health.dismiss());
+  REQUIRE(!health.dismiss());
+  REQUIRE(health.snapshot().dismissed);
+  health.onTransportStart(5000.0);
+  health.onMusicalNote();
+  REQUIRE(!health.tick(9000.0, 120.0));
+  REQUIRE(health.snapshot().status == Health::Status::Missing);
+  REQUIRE(health.snapshot().dismissed);
+
+  // Receiving a beat auto-clears Missing and clears dismissal; losing clicks later warns again.
+  REQUIRE(health.onBeat());
+  REQUIRE(health.snapshot().status == Health::Status::Receiving);
+  REQUIRE(!health.snapshot().dismissed);
+  REQUIRE(!health.onTransportStop(9500.0, 120.0));
+  health.onTransportStart(10000.0);
+  REQUIRE(!health.tick(12999.0, 120.0)); // silent playback waits 3s
+  REQUIRE(health.tick(13000.0, 120.0));
+  REQUIRE(health.snapshot().status == Health::Status::Missing);
+  REQUIRE(!health.snapshot().dismissed);
+
+  // Slow tempo (quarter=50 -> 1200 ms, e.g. 2/2 half-note = 2400 ms) scales
+  // the note threshold to 3000 ms, and onTransportStop catches Missing if the
+  // timer hasn't ticked yet.
+  REQUIRE(health.reset());
+  REQUIRE(health.snapshot().status == Health::Status::Idle);
+  health.onTransportStart(0.0);
+  health.onMusicalNote();
+  REQUIRE(!health.tick(2500.0, 50.0)); // < 2.5 quarters (3000 ms)
+  REQUIRE(health.onTransportStop(3100.0, 50.0));
+  REQUIRE(health.snapshot().status == Health::Status::Missing);
+}
+
 void testFrozenSaveCapturesEachPluginOnce() {
   Sandbox sandbox;
   fiddle::FiddleDatabase db;
@@ -5678,6 +5747,7 @@ int main(int argc, char **argv) {
   run("Lua scripts change notes, controllers and timing through the checked API", testLuaScriptApi);
   run("Lua scripts read note.dynamic and shape beat_stress and dynamic_delta across CC and velocity", testLuaBeatStressAndDynamicApi);
   run("MetronomeTempoTracker scales snap window with sample rate and tempo", testMetronomeTempoTrackerSnapWindow);
+  run("MetronomeHealthTracker detects missing clicks during playback without false alarms", testMetronomeHealthTracker);
   run("instrument replacement undo preserves both edited states", testInstrumentReplacementStateUndo);
   run("batch library refresh preserves independent live, imported, pending and missing state", testLayerLibrarySetupUndo);
   run("FX add/remove cycles preserve edited and pending state on all racks", testFxStateUndo);
