@@ -420,3 +420,18 @@ test('callAgentControl sends authenticated JSON line and returns result', async 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('parseArgs accepts --cancel-armed and ScoreTestUi exposes the headless handlers', () => {
+  assert.equal(parseArgs([]).cancelArmed, false);
+  assert.equal(parseArgs(['--cancel-armed']).cancelArmed, true);
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', '..');
+  const handlers = fs.readFileSync(path.join(repoRoot, 'Source/Server/ScoreTestUi.cpp'), 'utf8');
+  for (const message of ['requestScoreTests', 'armScoreTest', 'finishScoreTest', 'cancelScoreTest']) {
+    assert.match(handlers, new RegExp(`registerHandler\\("${message}"`));
+  }
+  for (const removed of ['openScoreTestScore', 'revealScoreTestScore', 'revealScoreTestRun', 'copyScoreTestText']) {
+    assert.doesNotMatch(handlers, new RegExp(removed));
+  }
+});
+

@@ -29,12 +29,14 @@ test("native View menu separates windows from mixer layout and tools share an is
     assert.match(native, /case kPrintMenuItemId: return "print"/);
     assert.match(component, /viewId == "print"/);
     assert.match(component, /make_unique<ToolWindow>/);
-    assert.match(entry, /\['print', 'chairs', 'audio-performance', 'score-tests'\].includes\(toolId\) \? ToolPane : App/);
+    assert.match(entry, /\['print', 'chairs', 'audio-performance'\].includes\(toolId\) \? ToolPane : App/);
     assert.match(window, /index.html\?mode=/);
     assert.match(native, /addSubMenu\("Windows", windows\)/);
     assert.match(native, /addSubMenu\("Mixer layout", layout\)/);
     assert.match(mixerSource, />Windows<\/span>/);
     assert.match(mixerSource, />Mixer layout<\/span>/);
+    assert.doesNotMatch(mixerSource, /score-tests|Score Tests/);
+    assert.doesNotMatch(native, /score-tests|Score Tests/);
     assert.match(component, /loadWindowSettings\("tool-" \+ viewId\)/);
     assert.match(window, /pending_ \|\| !isVisible\(\) \|\| isMinimised\(\)/);
     assert.match(window, /dirty_\[type\] = data/);

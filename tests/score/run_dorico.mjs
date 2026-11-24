@@ -48,6 +48,7 @@ Options:
   --list                     List all score tests and exit
   --dry-run                  Run Fiddle & Dorico preflight checks without opening scores
   --close-existing           Close any already-open Dorico projects without saving first
+  --cancel-armed             Cancel any already-armed score test in Fiddle before starting
   --keep-open                Leave the last opened test score open in Dorico
   --apply-template [id]      Apply playback template after opening each score
                              (default: auto — applies on .dorico files or if Fiddle
@@ -74,6 +75,7 @@ export function parseArgs(argv) {
     list: false,
     dryRun: false,
     closeExisting: false,
+    cancelArmed: false,
     keepOpen: false,
     applyTemplateMode: 'auto', // 'auto' | 'always' | 'never'
     templateId: DEFAULT_TEMPLATE_ID,
@@ -111,6 +113,8 @@ export function parseArgs(argv) {
       opts.dryRun = true;
     } else if (arg === '--close-existing') {
       opts.closeExisting = true;
+    } else if (arg === '--cancel-armed') {
+      opts.cancelArmed = true;
     } else if (arg === '--keep-open') {
       opts.keepOpen = true;
     } else if (arg === '--include-manual') {
@@ -394,11 +398,21 @@ async function runCli(argv = process.argv.slice(2)) {
   }
 
   if (scoreTestState.armed) {
-    process.stderr.write(
-      `Error: Fiddle already has score test "${scoreTestState.armed_test}" armed. ` +
-      `Finish or cancel it in Fiddle's Score Tests window first.\n`
-    );
-    return 2;
+    if (opts.cancelArmed) {
+      out(`Canceling already-armed score test "${scoreTestState.armed_test}" (--cancel-armed)...`);
+      const cancelled = await fiddle.cancelScoreTest();
+      if (!cancelled || cancelled.armed) {
+        process.stderr.write(`Error: Could not cancel armed score test "${scoreTestState.armed_test}".\n`);
+        return 2;
+      }
+      scoreTestState = cancelled;
+    } else {
+      process.stderr.write(
+        `Error: Fiddle already has score test "${scoreTestState.armed_test}" armed. ` +
+        `Pass --cancel-armed to cancel it first.\n`
+      );
+      return 2;
+    }
   }
 
   // Preflight via Fiddle Agent Control (best-effort)

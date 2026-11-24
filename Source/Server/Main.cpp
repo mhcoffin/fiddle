@@ -19,7 +19,6 @@ public:
   static constexpr int kLibraryManagerMenuItemId = 104;
   static constexpr int kHistoryMenuItemId = 105;
   static constexpr int kPrintMenuItemId = 106;
-  static constexpr int kScoreTestsMenuItemId = 108;
   static constexpr int kChairsMenuItemId = 111;
   static constexpr int kPluginsMenuItemId = 113;
   static constexpr int kSettingsMenuItemId = 114;
@@ -155,7 +154,6 @@ public:
       windows.addItem(kChairsMenuItemId, "Chairs...");
       windows.addItem(kSettingsMenuItemId, "Settings...");
       windows.addItem(kLibraryManagerMenuItemId, "Library Manager");
-      windows.addItem(kScoreTestsMenuItemId, "Score Tests...");
       windows.addItem(kHistoryMenuItemId, "Project History");
       windows.addSeparator();
       windows.addItem(kAudioPerformanceMenuItemId, "Audio Performance");
@@ -225,7 +223,6 @@ private:
     case kLibraryManagerMenuItemId: return "library-manager";
     case kHistoryMenuItemId: return "project-history";
     case kPrintMenuItemId: return "print";
-    case kScoreTestsMenuItemId: return "score-tests";
     case kChairsMenuItemId: return "chairs";
     case kPluginsMenuItemId: return "plugins";
     case kSettingsMenuItemId: return "settings";

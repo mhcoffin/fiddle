@@ -8,8 +8,8 @@ library touches the notes.
 
 **Status (2026-11-01): all four phases built; twelve of thirteen tests pass
 in Dorico; percussion-techniques' third run passed every note (below).** The test format
-and generator, thirteen tests, Fiddle's recorder and comparison, the Score
-Tests window, and looking up a run by its ID.
+and generator, thirteen tests, Fiddle's recorder and comparison, the Dorico
+Remote Control CLI runner, and looking up a run by its ID.
 
 | Test | Latest run | Result |
 | --- | --- | --- |
@@ -34,30 +34,11 @@ Tests window, and looking up a run by its ID.
 | cymbals-and-triangle | `cymbals-and-triangle-20261031-171854` | Pass: 16 of 16 on one-line staves: Dorico imported three single instruments (no kit, two plug-in slots) and routed each to its chair (suspended cymbal port 3 channel 8, triangle 9, bass drum 10). The cymbal's whole-note roll under p < f is one 2.4 s note on the tremolo base with CC1 56→72 one value every 150 ms; the bass drum's ff roll one note at CC1 80; hits by velocity (triangle mf 68, cymbal f 72), accents arriving on CC104. Switches 12.5 ms before each note, Off 25 ms before. |
 
 The first two basic-rhythm runs failed every note on `pinned_playback`: the
-Fiddle version in use pinned Strings r4, and reopening a saved test project
-restores the Fiddle version it was saved with. Open each test as a new
-project from the window, or reapply the template and save.
+Fiddle version in use pinned Strings r4, and reopening a saved test project restores the Fiddle version it was saved with.
+Open each test from its MusicXML (as `run_dorico.mjs` does by default), or
+reapply the template (automatic for `--dorico-file`).
 
-## Workflow
-
-1. In Fiddle, open **View ▸ Windows ▸ Score Tests…** (the menu bar, or the
-   **View** menu in the mixer's toolbar).
-2. Press **Arm** on a test, then click its score (or **Open in Dorico** in the
-   armed bar). Fiddle copies the MusicXML to
-   `~/Library/Application Support/Fiddle/ScoreTests/scores/` and opens it in
-   the newest installed Dorico.
-3. If the armed bar lists marks to add, add them in Dorico first (see
-   "Hand-applied marks"). Then play the score from the start to the end. The
-   armed bar counts the notes Fiddle receives. Played it twice? Only the
-   latest playthrough counts.
-4. Press **Done**. The window shows pass or fail, a line per failed note, and
-   the run ID. **Copy run ID** puts it on the clipboard; **Show run record**
-   reveals the file in Finder. **Cancel** disarms without a record.
-5. On a failure, give Claude the run ID (for example
-   `basic-rhythm-20261021-143200`). The run record holds the test, what
-   Fiddle received, the raw MIDI and the comparison.
-
-## Automated runs (Dorico Remote Control API)
+## Running score tests
 
 With both Dorico and `FiddleServer` running, the standalone CLI runner drives
 Dorico over its local Remote Control WebSocket (`ws://127.0.0.1:4560`) and
@@ -85,9 +66,15 @@ the session token is saved to
 `~/Library/Application Support/Fiddle/dorico-rc-token.json` so subsequent runs
 connect without prompting. Close any open Dorico projects before running (or
 pass `--close-existing` to discard them without saving) so Dorico's
-*Activate Project for Playback* dialog does not interrupt `File.Open`. Every
-automated run writes the same run record under
-`~/Library/Application Support/Fiddle/ScoreTests/runs/<run ID>.json` as the UI.
+*Activate Project for Playback* dialog does not interrupt `File.Open`. If a
+previous run was hard-killed while armed, pass `--cancel-armed` to clear the
+recorder first. Every run writes a standard run record under
+`~/Library/Application Support/Fiddle/ScoreTests/runs/<run ID>.json` and prints
+its run ID.
+
+On a failure, give an agent the run ID (for example
+`basic-rhythm-20261021-143200`). The run record holds the test, what Fiddle
+received, the raw MIDI, and the comparison.
 
 ## Looking up a run
 
@@ -112,7 +99,7 @@ automated run writes the same run record under
 | `specs/<id>.json` | One test: instruments and their music in the notation below. The single source of truth. |
 | `generated/<id>.musicxml` | The score to open in Dorico. |
 | `generated/<id>.expected.json` | Every sounding note as the bridge decoder should receive it. |
-| `generated/index.json` | The list of tests, for Fiddle's pane. |
+| `generated/index.json` | The list of tests, read by FiddleServer and `run_dorico.mjs`. |
 | `scoretest.py`, `generate.py` | The notation parser, MusicXML writer and expected-result builder. |
 | `run_dorico.mjs`, `dorico_rc.mjs`, `fiddle_bridge.mjs` | Automated Dorico Remote Control CLI runner and its Dorico/Fiddle clients. |
 
@@ -183,9 +170,8 @@ dynamics, accents, marcato, staccato, tenuto, tremolos, trills and the x
 notehead (as a head only, with no technique), and drops the rest. So a spec names them as marks (`PERCUSSION` in
 `scoretest.py`) and the operator adds each in Dorico before playing. The
 generator puts an "add: …" cue above each such note in the MusicXML, and
-writes the list of steps into the expected result and `index.json`. The
-Score Tests window shows that list while the test is armed, with the bar,
-beat, part and the exact Dorico item, for example:
+writes the list of steps into the expected result and `index.json` (`by_hand`),
+with the bar, beat, part and the exact Dorico item, for example:
 
     Bar 4 beat 1, Snare Drum: Playing Techniques panel ▸ Unpitched Percussion ▸ Snares Off
     Bar 1 beat 3, Snare Drum: Option-Shift-Up/Down on the note until its head is slashed (Rim shot)
@@ -307,8 +293,8 @@ setting: the bridge maps pin them.
 ## Recording and comparing (Fiddle)
 
 `Source/Server/ScoreTest.h` holds the recorder and the comparison;
-`ScoreTestUi.cpp` connects them to the Score Tests window
-(`ui/src/lib/ScoreTests.svelte`).
+`Source/Server/ScoreTestUi.cpp` exposes them over Fiddle's WebView JS bridge
+for `tests/score/run_dorico.mjs`.
 
 - **Arm** (`armScoreTest` with a test ID) loads the test's expected result
   from the app bundle (`Contents/Resources/ScoreTests`, a copy of

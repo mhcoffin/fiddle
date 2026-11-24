@@ -1,6 +1,6 @@
 ---
 name: score-test-run
-description: Explain a Fiddle score test run and find the cause of its failures. Use when the user gives a score test run ID (like basic-rhythm-20261021-143200, from Fiddle's Score Tests window) or asks why a score test failed.
+description: Explain a Fiddle score test run and find the cause of its failures. Use when the user gives a score test run ID (like basic-rhythm-20261021-143200, from tests/score/run_dorico.mjs or fiddle_list_score_test_runs) or asks why a score test failed.
 ---
 
 # Explaining a score test run

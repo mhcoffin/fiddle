@@ -2936,8 +2936,7 @@ void MainComponent::pushToDebugWindow(const juce::String &js) {
 void MainComponent::showView(const juce::String &viewId) {
   static const std::map<juce::String, juce::String> tools{
       {"print", "Print Audio"}, {"chairs", "Chairs"},
-      {"audio-performance", "Audio Performance"},
-      {"score-tests", "Score Tests"}};
+      {"audio-performance", "Audio Performance"}};
   if (const auto spec = tools.find(viewId); spec != tools.end()) {
     auto &window = toolWindows_[viewId];
     if (!window) {
@@ -3013,7 +3012,6 @@ void MainComponent::refreshToolWindow(const juce::String &id) {
   if (found == toolWindows_.end()) return;
   if (id == "print") pushMixPrintState();
   else if (id == "audio-performance") pushAudioDiagnostics();
-  else if (id == "score-tests") pushScoreTestState();
   else if (id == "chairs") {
     pushChairState();
     pushUndoState();
@@ -3648,8 +3646,7 @@ void MainComponent::broadcastMessage(const juce::String &type,
       "chairOperationResult", "chairTemplateResult", "setBridgeMapState",
       "projectBranchSwitchResult"};
   for (auto &[id, window] : toolWindows_)
-    if ((id == "chairs" && chairTopics.contains(type)) ||
-        (id == "score-tests" && type == "scoreTestState"))
+    if (id == "chairs" && chairTopics.contains(type))
       window->sendMessage(type, data);
   auto *envelope = new juce::DynamicObject();
   envelope->setProperty("type", type);

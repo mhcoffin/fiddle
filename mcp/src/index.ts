@@ -193,9 +193,9 @@ function createServer(era: 'legacy' | 'modern'): McpServer {
 
   server.registerTool('fiddle_get_score_test_run', {
     title: 'Get score test run',
-    description: 'Explain a score test run by its run ID (shown in Fiddle\'s Score Tests window, for example basic-rhythm-20261021-143200): result, part bindings, bridge state, and every failed, missing and extra note with what was expected and what arrived. Pass note to also get that note\'s checks and the MIDI Fiddle saw around it.',
+    description: 'Explain a score test run by its run ID (for example basic-rhythm-20261021-143200, printed by tests/score/run_dorico.mjs or listed by fiddle_list_score_test_runs): result, part bindings, bridge state, and every failed, missing and extra note with what was expected and what arrived. Pass note to also get that note\'s checks and the MIDI Fiddle saw around it.',
     inputSchema: z.object({
-      run_id: z.string().min(1).describe('Run ID from the Score Tests window'),
+      run_id: z.string().min(1).describe('Run ID (for example from tests/score/run_dorico.mjs or fiddle_list_score_test_runs)'),
       note: z.number().int().min(0).optional().describe('Expected note index to show in detail, with MIDI around it'),
       midi_window_ms: z.number().min(1).max(5000).optional().describe('MIDI window around the note, in ms (default 50)'),
       limit: z.number().int().min(1).max(500).optional().describe('Most failed and extra notes to return (default 50)')

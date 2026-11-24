@@ -5,7 +5,6 @@
     import PrintPanel from "./PrintPanel.svelte";
     import ChairManager from "./ChairManager.svelte";
     import AudioDiagnostics from "./AudioDiagnostics.svelte";
-    import ScoreTests from "./ScoreTests.svelte";
 
     let { toolId } = $props();
     let visible = $state(true);
@@ -32,7 +31,6 @@
     {#if toolId === "print"}<PrintPanel />
     {:else if toolId === "chairs"}<ChairManager onClose={close} />
     {:else if toolId === "audio-performance"}<AudioDiagnostics standalone {visible} onClose={close} />
-    {:else if toolId === "score-tests"}<ScoreTests {visible} onClose={close} />
     {/if}
 </div>
 
