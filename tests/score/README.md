@@ -57,6 +57,38 @@ project from the window, or reapply the template and save.
    `basic-rhythm-20261021-143200`). The run record holds the test, what
    Fiddle received, the raw MIDI and the comparison.
 
+## Automated runs (Dorico Remote Control API)
+
+With both Dorico and `FiddleServer` running, the standalone CLI runner drives
+Dorico over its local Remote Control WebSocket (`ws://127.0.0.1:4560`) and
+Fiddle's score-test recorder over the local WebView bridge (`127.0.0.1:9223`):
+
+```sh
+# List tests (auto vs manual)
+node tests/score/run_dorico.mjs --list
+
+# Preflight only (Dorico + Fiddle reachability, chairs, template & playbackOptions.xml)
+node tests/score/run_dorico.mjs --dry-run
+
+# Run all pure-MusicXML tests hands-free
+node tests/score/run_dorico.mjs
+
+# Run specific tests
+node tests/score/run_dorico.mjs basic-rhythm repeated-notes horn
+
+# Include a manual test using a saved marked-up .dorico project
+node tests/score/run_dorico.mjs --dorico-file percussion-techniques=/path/to/marked.dorico
+```
+
+On the first run, Dorico prompts once to approve **Fiddle Score Test Runner**;
+the session token is saved to
+`~/Library/Application Support/Fiddle/dorico-rc-token.json` so subsequent runs
+connect without prompting. Close any open Dorico projects before running (or
+pass `--close-existing` to discard them without saving) so Dorico's
+*Activate Project for Playback* dialog does not interrupt `File.Open`. Every
+automated run writes the same run record under
+`~/Library/Application Support/Fiddle/ScoreTests/runs/<run ID>.json` as the UI.
+
 ## Looking up a run
 
 - `python3 tests/score/run_report.py <run ID>` explains a run: result, part
@@ -82,6 +114,7 @@ project from the window, or reapply the template and save.
 | `generated/<id>.expected.json` | Every sounding note as the bridge decoder should receive it. |
 | `generated/index.json` | The list of tests, for Fiddle's pane. |
 | `scoretest.py`, `generate.py` | The notation parser, MusicXML writer and expected-result builder. |
+| `run_dorico.mjs`, `dorico_rc.mjs`, `fiddle_bridge.mjs` | Automated Dorico Remote Control CLI runner and its Dorico/Fiddle clients. |
 
 After editing or adding a spec, run `python3 tests/score/generate.py`.
 `ctest -R score_test_specs` (part of `scripts/test.sh`) fails if the generated

@@ -842,6 +842,9 @@ if(FIDDLE_PYTHON3)
 endif()
 
 find_program(NODE_EXECUTABLE node REQUIRED)
+add_test(NAME score_test_runner
+    COMMAND "${NODE_EXECUTABLE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/tests/score/test_run_dorico.mjs")
+set_tests_properties(score_test_runner PROPERTIES LABELS "score-tests;regression;stable")
 # Discover every UI regression file, including newly added ones. These include
 # pure model tests and source-contract checks; they are not browser interaction tests.
 file(GLOB UI_TEST_FILES CONFIGURE_DEPENDS
