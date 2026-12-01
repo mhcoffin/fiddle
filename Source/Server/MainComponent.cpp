@@ -6121,6 +6121,7 @@ void MainComponent::pushChairState() {
     }
   }
   broadcastMessage("setChairState", juce::var(result));
+  pushBridgeMapState();
 }
 
 void MainComponent::pushLayerCatalog() {

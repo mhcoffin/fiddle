@@ -152,4 +152,18 @@ test("newer built-in bridge maps surface an update offer on current setups only 
     }, 1);
     assert.equal(unusedOnly.tone, "ok");
     assert.equal(unusedOnly.canUpdateMaps, false);
+
+    // A brand-new built-in section (unpinned hash "") covering an existing chair surfaces Update Bridge Maps.
+    const newSection = templateSummary(status, {
+        sections: [
+            { key: "strings", label: "Orchestral strings", hash: "h-str", updateAvailable: false, builtInRevision: 6 },
+            { key: "keyboards", label: "Keyboards", hash: "", updateAvailable: true, builtInRevision: 1 },
+        ],
+        assignments: [{ port: 0, channel: 2, hash: "h-str" }],
+    }, 2);
+    assert.equal(newSection.tone, "info");
+    assert.equal(newSection.badge, "Updates available");
+    assert.equal(newSection.canUpdateMaps, true);
+    assert.equal(newSection.canInstall, false);
+    assert.match(newSection.detail, /keyboards/i);
 });

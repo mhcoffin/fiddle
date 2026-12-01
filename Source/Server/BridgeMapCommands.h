@@ -65,6 +65,8 @@ public:
   // The app's built-in section maps (Resources/BridgeMaps), compiled once.
   // A section pinned to another revision can be moved to them.
   using TemplateLoader = std::function<juce::String(const BridgeSectionInfo &)>;
+  using ChairProvider = std::function<std::vector<ChairInput>()>;
+  void setChairProvider(ChairProvider provider) { chairProvider_ = std::move(provider); }
   void setBuiltIns(const TemplateLoader &loadTemplate) {
     builtIns_.clear();
     for (const auto &info : bridgeSections()) {
@@ -75,18 +77,39 @@ public:
     }
   }
   // Pin each listed section (all sections when empty) to its built-in map,
-  // and move every channel that used the old pin. Recorded as one undoable
+  // and move every channel that used the old pin. When a newly added built-in
+  // section is not yet pinned in this project, pins it and routes any matching
+  // chairs from `chairs` (or the chair provider). Recorded as one undoable
   // change; Dorico needs the reinstalled playback template afterwards.
-  bool useBuiltInSections(const std::vector<juce::String> &keys = {}) {
+  bool useBuiltInSections(const std::vector<juce::String> &keys = {},
+                          const std::vector<ChairInput> &explicitChairs = {}) {
     if (!canChange()) return false;
+    const auto chairs = explicitChairs.empty() && chairProvider_ ? chairProvider_() : explicitChairs;
     auto after = project_;
     juce::StringArray updated;
     for (const auto &info : bridgeSections()) {
       if (!keys.empty() && std::find(keys.begin(), keys.end(), juce::String(info.key)) == keys.end()) continue;
       const auto builtIn = builtIns_.find(info.key);
+      if (builtIn == builtIns_.end()) continue;
+      const auto now = builtIn->second->contentHash;
       const auto pin = after.sections.find(info.key);
-      if (builtIn == builtIns_.end() || pin == after.sections.end()) continue;
-      const auto old = pin->second, now = builtIn->second->contentHash;
+      if (pin == after.sections.end()) {
+        bool routed = false;
+        for (const auto &chair : chairs) {
+          if (chair.flatIndex <= 0) continue; // unassigned or metronome (port 0, ch 1)
+          if (bridgeSectionForInstrument(chair.entityId) != info.section) continue;
+          const BridgeMapProject::Endpoint endpoint{chair.flatIndex / 16, chair.flatIndex % 16 + 1};
+          if (endpoint == BridgeMapProject::Endpoint{0, 1}) continue;
+          after.assignments[endpoint] = now;
+          routed = true;
+        }
+        if (!routed) continue;
+        after.documents[now] = builtIn->second;
+        after.sections[info.key] = now;
+        updated.add(info.label);
+        continue;
+      }
+      const auto old = pin->second;
       if (old == now) continue;
       if (const auto doc = after.documents.find(old);
           doc != after.documents.end() && builtIn->second->revision < doc->second->revision)
@@ -213,7 +236,8 @@ public:
     return it == project_.documents.end() ? juce::String{} : it->second->sourceXml;
   }
   juce::String exportBundle() const { return project_.serialize(); }
-  juce::var status() const {
+  juce::var status(const std::vector<ChairInput> &explicitChairs = {}) const {
+    const auto chairs = explicitChairs.empty() && chairProvider_ ? chairProvider_() : explicitChairs;
     auto *o = new juce::DynamicObject(); juce::Array<juce::var> docs, assignments;
     for (const auto &[hash, doc] : project_.documents) {
       auto *d = new juce::DynamicObject(); d->setProperty("hash", hash); d->setProperty("name", doc->name);
@@ -272,8 +296,10 @@ public:
         s->setProperty("builtInSchema", builtIn->second->schema);
         s->setProperty("builtInPinsPlayback", builtIn->second->compiled->pinnedPlayback);
         const bool differs = pin != project_.sections.end() && pin->second != builtIn->second->contentHash;
+        const bool newForChairs = pin == project_.sections.end() && !project_.sections.empty()
+                                  && hasChairInSection(chairs, info.section);
         const bool builtInOlder = differs && pinnedRevision > 0 && builtIn->second->revision < pinnedRevision;
-        s->setProperty("updateAvailable", differs && !builtInOlder);
+        s->setProperty("updateAvailable", (differs && !builtInOlder) || newForChairs);
         s->setProperty("builtInOlder", builtInOlder);
       }
       sections.add(juce::var(s));
@@ -329,6 +355,13 @@ public:
     return 0;
   }
 private:
+  static bool hasChairInSection(const std::vector<ChairInput> &chairs, BridgeSection section) {
+    for (const auto &chair : chairs) {
+      if (chair.flatIndex <= 0) continue; // unassigned or metronome (port 0, ch 1)
+      if (bridgeSectionForInstrument(chair.entityId) == section) return true;
+    }
+    return false;
+  }
   bool canChange() {
     if (busy_() || tracker_.hasActiveNotes()) return fail("Stop playback and release auditioned notes before changing or verifying bridge maps");
     return true;
@@ -348,6 +381,7 @@ private:
   std::shared_ptr<const BridgeRevisionArchive> archive_;
   std::map<juce::String, int> archiveRevisions_;
   std::map<juce::String, std::shared_ptr<const BridgeMapDocument>> builtIns_;
+  ChairProvider chairProvider_;
   std::set<BridgeMapProject::Endpoint> verified_;
   juce::String error_;
 };

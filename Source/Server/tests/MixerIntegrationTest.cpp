@@ -4581,6 +4581,35 @@ void testBridgeSectionsFromChairs() {
   REQUIRE(bridges.applyChairSections({{1, "instrument.strings.violin"}}, load));
   const auto stringsOnly = bridges.assignedSectionRevisions();
   REQUIRE(stringsOnly.count("strings") == 1 && !stringsOnly.count("woodwinds") && !stringsOnly.count("brass"));
+
+  // A newly added built-in section (unpinned in an older saved project) advertises
+  // updateAvailable only when a chair in that section exists, and useBuiltInSections
+  // pins it and routes those chairs so Install Playback Template becomes enabled.
+  bridges.setBuiltIns(load);
+  REQUIRE(fiddle::BridgeMapProject::parse(f.mixer.projectSettings().bridgeMapsJson, project, error));
+  const auto kbHash = project.sections.at("keyboards");
+  project.sections.erase("keyboards");
+  project.documents.erase(kbHash);
+  REQUIRE(bridges.importBundle(project.serialize()));
+  const std::vector<fiddle::BridgeMapCommands::ChairInput> violinOnly{{1, "instrument.strings.violin"}};
+  const std::vector<fiddle::BridgeMapCommands::ChairInput> withPiano{
+      {1, "instrument.strings.violin"}, {5, "instrument.keyboard.piano"}};
+  status = bridges.status(violinOnly);
+  REQUIRE(!bool(section("keyboards")["updateAvailable"]));
+  status = bridges.status(withPiano);
+  REQUIRE(bool(section("keyboards")["updateAvailable"]) && section("keyboards")["hash"].toString().isEmpty());
+  // Using chairProvider matches passing chairs explicitly.
+  bridges.setChairProvider([&] { return withPiano; });
+  status = bridges.status();
+  REQUIRE(bool(section("keyboards")["updateAvailable"]));
+  const auto beforeAdopt = f.mixer.projectSettings().bridgeMapsJson;
+  REQUIRE(bridges.useBuiltInSections({"keyboards"}));
+  REQUIRE(fiddle::BridgeMapProject::parse(f.mixer.projectSettings().bridgeMapsJson, project, error));
+  REQUIRE(project.sections.at("keyboards") == kbHash);
+  REQUIRE(project.assignments.at({0, 6}) == kbHash);
+  status = bridges.status();
+  REQUIRE(!bool(section("keyboards")["updateAvailable"]));
+  REQUIRE(f.undo.undo() && f.mixer.projectSettings().bridgeMapsJson == beforeAdopt);
 }
 
 void testProjectSettingsAndAtomicMixerUndo() {

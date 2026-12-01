@@ -60,6 +60,18 @@
                   onclick={() => dispatchCpp("exportBridgeMap", section.hash)}
                 >Export…</button>
               </td>
+            {:else if section.updateAvailable}
+              <td class="map-info">
+                <div class="sub update">New built-in map available: revision {section.builtInRevision}</div>
+              </td>
+              <td class="actions">
+                <button
+                  class="update-btn"
+                  disabled={bridgeState.busy}
+                  title={bridgeState.busy ? "Stop playback before updating bridge maps" : `Use built-in ${section.label.toLowerCase()} map (revision ${section.builtInRevision})`}
+                  onclick={() => useBuiltIn(section.key)}
+                >Use r{section.builtInRevision}</button>
+              </td>
             {:else}
               <td class="map-info muted" colspan="2">Assigned when the playback template is installed</td>
             {/if}

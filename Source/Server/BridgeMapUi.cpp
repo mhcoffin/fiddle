@@ -37,6 +37,13 @@ void MainComponent::setupBridgeMapHandlers() {
     const auto file = templates.getChildFile(info.templateFile);
     return file.existsAsFile() ? file.loadFileAsString() : juce::String{};
   });
+  bridgeMapCommands_->setChairProvider([this] {
+    std::vector<BridgeMapCommands::ChairInput> result;
+    if (auto *repository = db_.getLibraryRoutingRepository())
+      for (const auto &chair : repository->listChairs())
+        result.push_back({chair.flatIndex, juce::String(chair.instrumentEntityId)});
+    return result;
+  });
   refreshBridgeArchive();
   mixer_.onBridgeMapsChanged = [this](const std::string &json) {
     bridgeMapCommands_->restore(json); pushBridgeMapState(); broadcastTemplateDirty();
