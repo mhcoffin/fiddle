@@ -562,6 +562,19 @@ void testInitialStateRestoreSkipsRedundantCaptures() {
   CHECK(slot.applyState(restoredState.getData(),
                         static_cast<int>(restoredState.getSize())));
   CHECK(captures == 1);
+
+  // markLoading() preserves queued state bytes and bumps loadGeneration() so
+  // paced loaders can detect unload/modification before instantiation starts.
+  fiddle::HostedPluginSlot queuedSlot(fiddle::PluginSlotRole::instrument);
+  const auto genBefore = queuedSlot.loadGeneration();
+  queuedSlot.markLoading(makeDescription(99, true, 0, 2), restoredState);
+  const auto genQueued = queuedSlot.loadGeneration();
+  CHECK(genQueued > genBefore);
+  CHECK(queuedSlot.status() == fiddle::HostedPluginStatus::loading);
+  CHECK(queuedSlot.pluginUid() == 99);
+  CHECK(queuedSlot.cachedState() == restoredState);
+  queuedSlot.unload();
+  CHECK(queuedSlot.loadGeneration() > genQueued);
 }
 
 int main(int argc, char **argv) {

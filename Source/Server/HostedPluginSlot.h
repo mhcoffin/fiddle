@@ -117,10 +117,15 @@ public:
                         double sampleRate, int blockSize, juce::String &error,
                         bool captureInitialState = true);
 
+  void markLoading(const juce::PluginDescription &description,
+                   const juce::MemoryBlock &state);
   void markMissing(const juce::PluginDescription &description,
                    const juce::MemoryBlock &state, const juce::String &error);
   void unload();
   void reclaimRetiredRuntimes();
+  [[nodiscard]] uint64_t loadGeneration() const noexcept {
+    return loadGeneration_;
+  }
 
   void prepareToPlay(double sampleRate, int blockSize);
   [[nodiscard]] RuntimeRead readRuntime() const noexcept;

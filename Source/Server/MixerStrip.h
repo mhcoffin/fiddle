@@ -365,6 +365,15 @@ public:
                                   std::unique_ptr<juce::AudioProcessor> processor,
                                   juce::String &error);
 
+  /// Mark this strip's instrument slot as queued for paced asynchronous load,
+  /// preserving requested plugin identity and saved state bytes until loaded.
+  void markPluginLoading(const juce::PluginDescription &desc,
+                         const juce::MemoryBlock &initialState = {});
+
+  [[nodiscard]] uint64_t pluginLoadGeneration() const noexcept {
+    return instrumentSlot_.loadGeneration();
+  }
+
   /// Preserve an unavailable instrument's identity and serialized state.
   void markPluginMissing(int uid, const juce::MemoryBlock &state,
                          const juce::String &error);

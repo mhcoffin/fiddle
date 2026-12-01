@@ -212,6 +212,20 @@ bool HostedPluginSlot::installProcessor(
   return true;
 }
 
+void HostedPluginSlot::markLoading(const juce::PluginDescription &description,
+                                   const juce::MemoryBlock &state) {
+  ++loadGeneration_;
+  if (!hasProcessor()) {
+    description_ = description;
+    compatibility_ = PluginCompatibility::fromDescription(description, role_);
+    pluginUid_ = description.uniqueId;
+    cachedState_ = state;
+    missingState_.reset();
+  }
+  status_ = HostedPluginStatus::loading;
+  lastError_.clear();
+}
+
 void HostedPluginSlot::markMissing(const juce::PluginDescription &description,
                                    const juce::MemoryBlock &state,
                                    const juce::String &error) {

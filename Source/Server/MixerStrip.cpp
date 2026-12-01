@@ -760,6 +760,13 @@ bool MixerStrip::installInstrumentProcessor(
   return true;
 }
 
+void MixerStrip::markPluginLoading(const juce::PluginDescription &desc,
+                                   const juce::MemoryBlock &initialState) {
+  pendingInstrument_ = InstrumentSnapshot{desc, initialState};
+  pluginUid = desc.uniqueId;
+  instrumentSlot_.markLoading(desc, initialState);
+}
+
 void MixerStrip::markPluginMissing(int uid, const juce::MemoryBlock &state,
                                    const juce::String &error) {
   pendingInstrument_.reset();

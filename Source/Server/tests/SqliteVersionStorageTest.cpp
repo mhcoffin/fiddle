@@ -1,4 +1,5 @@
 #include "../SqliteVersionStorage.h"
+#include "../StartupVersionIdentity.h"
 
 #include <iostream>
 #include <mutex>
@@ -440,9 +441,71 @@ void testLuaSourcesEncoding() {
   CHECK(decodeLuaSources("3:abc4").empty());  // trailing length without a colon
 }
 
+void testStartupVersionIdentityResolution() {
+  using BranchTuple = std::tuple<fiddle::versioning::BranchId, std::string,
+                                 fiddle::versioning::VersionId>;
+  const std::vector<BranchTuple> branches{
+      {"b-main", "Main", "v-main-head"},
+      {"b-work", "B1", "v-work-head"},
+  };
+  const auto hasVersion = [](const fiddle::versioning::VersionId &id) {
+    return id == "v-main-head" || id == "v-work-head" || id == "v-work-old";
+  };
+
+  // Exact persisted branch + head version -> attached.
+  {
+    const auto r = fiddle::resolveStartupVersionIdentity(
+        branches, "b-work", "v-work-head", hasVersion);
+    CHECK(r.branchId == "b-work");
+    CHECK(r.versionId == "v-work-head");
+    CHECK(!r.detached);
+  }
+  // Exact persisted branch + historical version -> detached.
+  {
+    const auto r = fiddle::resolveStartupVersionIdentity(
+        branches, "b-work", "v-work-old", hasVersion);
+    CHECK(r.branchId == "b-work");
+    CHECK(r.versionId == "v-work-old");
+    CHECK(r.detached);
+  }
+  // Persisted branch exists, persisted version missing -> branch head.
+  {
+    const auto r = fiddle::resolveStartupVersionIdentity(
+        branches, "b-work", "v-deleted", hasVersion);
+    CHECK(r.branchId == "b-work");
+    CHECK(r.versionId == "v-work-head");
+    CHECK(!r.detached);
+  }
+  // Persisted branch deleted or empty -> first branch head.
+  {
+    const auto r = fiddle::resolveStartupVersionIdentity(
+        branches, "b-deleted", "v-work-head", hasVersion);
+    CHECK(r.branchId == "b-main");
+    CHECK(r.versionId == "v-main-head");
+    CHECK(!r.detached);
+  }
+  {
+    const auto r = fiddle::resolveStartupVersionIdentity(branches, "", "",
+                                                         hasVersion);
+    CHECK(r.branchId == "b-main");
+    CHECK(r.versionId == "v-main-head");
+    CHECK(!r.detached);
+  }
+  // Empty branch list -> empty identity.
+  {
+    const auto r = fiddle::resolveStartupVersionIdentity({}, "b-work",
+                                                         "v-work-head",
+                                                         hasVersion);
+    CHECK(r.branchId.empty());
+    CHECK(r.versionId.empty());
+    CHECK(!r.detached);
+  }
+}
+
 int main() {
   std::cout << "===== SQLite Version Storage Tests =====\n";
   testStripStateRoundTripsThroughMigratedSqlite();
+  testStartupVersionIdentityResolution();
   testMuteAndSoloParticipateInStripIdentity();
   testMasterAudioRoundTripsThroughSqlite();
   testGarbageCollectionRetainsEverythingReferencedByVersions();

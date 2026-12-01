@@ -36,6 +36,7 @@
 #include "WebViewBridge.h"
 #include "midi_event.pb.h"
 #include <chrono>
+#include <deque>
 #include <future>
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_gui_extra/juce_gui_extra.h>
@@ -326,7 +327,11 @@ private:
   std::chrono::steady_clock::time_point startupStartTime_{
       std::chrono::steady_clock::now()};
   std::chrono::steady_clock::time_point startupPhaseTime_{startupStartTime_};
+  juce::File startupLogFile_;
   void logStartupPhase(const juce::String &label);
+  void persistActiveVersionIdentity();
+  void clearActiveVersionIdentity();
+  int restoreSessionFromDB();
   bool initComplete_ = false;
   bool migratedToDag_ = false;
   juce::StringArray initMessages_;
@@ -548,6 +553,9 @@ private:
   void saveAllStripsToDB(bool captureLiveState = true);
   void saveMasterAudioToDB(bool captureLiveState = true);
 
+  /// Restore cached VST3 plugin descriptions from SQLite into PluginScanner.
+  void restorePluginCacheFromDB();
+
   /// Load strips from SQLite into the mixer.
   void loadStripsFromDB();
   void restoreMasterAudio(const MasterAudioSnapshot &snapshot,
@@ -631,13 +639,29 @@ private:
     int succeeded = 0;
     int failed = 0;
     bool active = false;
+    bool accepting = false;
     uint32_t lastUiPushMs = 0;
     bool uiPushScheduled = false;
   };
+  struct QueuedStartupPluginLoad {
+    juce::String stripId;
+    int pluginUid = 0;
+    juce::PluginDescription description;
+    juce::MemoryBlock state;
+    uint64_t expectedSlotGeneration = 0;
+    uint64_t queueGeneration = 0;
+    std::shared_ptr<StartupPluginBatch> batch;
+  };
   std::shared_ptr<StartupPluginBatch> startupPluginBatch_;
+  std::deque<QueuedStartupPluginLoad> startupPluginQueue_;
+  uint64_t startupPluginQueueGeneration_ = 0;
+  bool startupPluginLoadInFlight_ = false;
   void noteStartupPluginSettled(const std::shared_ptr<StartupPluginBatch> &batch,
                                 bool countedResult, bool success);
   void releaseStartupPluginBatchBarrier();
+  void pumpNextStartupPlugin();
+  void cancelStartupPluginQueue();
+  bool isStartupPluginLoading() const;
 
   /// Counter for throttling plugin state polls (20ms timer × 100 = 2s).
   int pluginPollCounter_ = 0;

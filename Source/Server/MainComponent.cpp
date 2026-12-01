@@ -1,4 +1,5 @@
 #include "MainComponent.h"
+#include "StartupVersionIdentity.h"
 #include "HostTransport.h"
 #include "FileChooserLaunch.h"
 #include "LaunchWindowPlacement.h"
@@ -67,6 +68,8 @@ struct MainComponent::InstrumentBrowserLoadResult {
 namespace {
 constexpr const char *kDoricoInstrumentsCacheKey =
     "dorico_instruments_cache_v1";
+constexpr const char *kLastBranchIdSetting = "last_branch_id";
+constexpr const char *kLastVersionIdSetting = "last_version_id";
 } // namespace
 
 void MainComponent::logStartupPhase(const juce::String &label) {
@@ -78,8 +81,28 @@ void MainComponent::logStartupPhase(const juce::String &label) {
                            now - startupStartTime_)
                            .count();
   startupPhaseTime_ = now;
-  std::cerr << "[Startup] " << label << " (" << phaseMs << "ms, total "
-            << totalMs << "ms)" << std::endl;
+  const juce::String line = "[Startup] " + label + " (" +
+                            juce::String(phaseMs) + "ms, total " +
+                            juce::String(totalMs) + "ms)";
+  std::cerr << line << std::endl;
+  if (startupLogFile_ != juce::File{})
+    startupLogFile_.appendText(line + "\n");
+}
+
+void MainComponent::persistActiveVersionIdentity() {
+  if (!db_.isOpen())
+    return;
+  if (!currentBranchId_.empty())
+    db_.saveSetting(kLastBranchIdSetting, currentBranchId_);
+  if (!currentVersionId_.empty())
+    db_.saveSetting(kLastVersionIdSetting, currentVersionId_);
+}
+
+void MainComponent::clearActiveVersionIdentity() {
+  if (!db_.isOpen())
+    return;
+  db_.saveSetting(kLastBranchIdSetting, "");
+  db_.saveSetting(kLastVersionIdSetting, "");
 }
 
 void MainComponent::ensureDebugWindow() {
@@ -168,6 +191,9 @@ MainComponent::MainComponent()
                      [this](std::function<void()> f) { safeCallAsync(f); }),
       libraryPatchPreviewHost_(mixer_.getFormatManager()),
       agentPatchPlayers_(mixer_.getFormatManager()) {
+  startupLogFile_ =
+      FiddleConfig::getAppDataDir().getChildFile("last-startup.log");
+  startupLogFile_.replaceWithText("");
   // Chair buses appear as layers are added; watch their effect racks too,
   // and show the new chair strip. This runs with the mixer locked, so the
   // state is pushed later (once for a burst, such as loading a project).
@@ -1427,14 +1453,29 @@ void MainComponent::initDatabase() {
     stateManager_.setVersionStore(versionStore_.get());
     stateManager_.setRoutingRepository(db_.getLibraryRoutingRepository());
 
-    // Track the current branch (default to first remaining branch, i.e. "Main").
-    for (const auto &[bid, name, headId] : allBranches) {
-      if (removedBranches.count(bid) > 0)
-        continue;
-      currentBranchId_ = bid;
+    // Restore the last active branch/version persisted in SQLite so the
+    // version identity matches the session DB's strips & layers across
+    // restarts (avoiding a full 48-plugin reload when Dorico reconnects to the
+    // same project). Fall back to the first remaining branch ("Main").
+    std::vector<
+        std::tuple<versioning::BranchId, std::string, versioning::VersionId>>
+        remainingBranches;
+    remainingBranches.reserve(allBranches.size());
+    for (const auto &entry : allBranches) {
+      if (removedBranches.count(std::get<0>(entry)) == 0)
+        remainingBranches.push_back(entry);
+    }
+    const auto startupIdentity = resolveStartupVersionIdentity(
+        remainingBranches, db_.loadSetting(kLastBranchIdSetting),
+        db_.loadSetting(kLastVersionIdSetting),
+        [this](const versioning::VersionId &id) {
+          return versionStore_->getVersion(id).has_value();
+        });
+    if (!startupIdentity.branchId.empty()) {
+      currentBranchId_ = startupIdentity.branchId;
       stateManager_.setCurrentBranchId(currentBranchId_);
-      currentVersionId_ = headId;
-      break;
+      currentVersionId_ = startupIdentity.versionId;
+      isDetached_ = startupIdentity.detached;
     }
   } else {
     std::cerr << "[MainComponent] WARNING: VersionStore not available — "
@@ -1629,29 +1670,111 @@ void MainComponent::migrateLegacyLibraryPatches() {
   }
 }
 
+int MainComponent::restoreSessionFromDB() {
+  // Coalesce startup plug-in completion notifications and pace VST3 loads
+  // one-by-one through startupPluginQueue_ so the UI, AgentControl, and
+  // Dorico remain responsive and cancellations drop remaining loads in 0ms.
+  startupPluginBatch_ = std::make_shared<StartupPluginBatch>();
+  startupPluginBatch_->active = true;
+  startupPluginBatch_->accepting = true;
+  startupPluginBatch_->pending = 1; // Construction barrier until queueing finishes.
+
+  // Normal load from SQLite
+  loadStripsFromDB();
+
+  // Chairs/layers are the sole live routing model. An empty chair roster
+  // intentionally produces an empty mixer rather than reviving legacy strips.
+  syncMixerToLayers();
+
+  // Existing branch heads predate routing snapshots. Make the one-time
+  // upgrade visible as an unsaved change so the next Fiddle or Dorico save
+  // records even an intentionally empty chair roster. Never dirty a detached
+  // historical version (matches loadStoredVersion).
+  std::optional<versioning::FiddleState> startupVersionState;
+  if (versionStore_ && !currentVersionId_.empty()) {
+    const auto version = versionStore_->getVersion(currentVersionId_);
+    startupVersionState =
+        version ? versionStore_->getState(version->stateHash) : std::nullopt;
+    if (!isDetached_ && startupVersionState &&
+        startupVersionState->routingState.schemaVersion == 0) {
+      stateManager_.markDirty();
+      broadcastMessage("setDirtyState", true);
+      pushLogMessage("<b>[Upgrade]</b> Save once to add chair/layer data to "
+                     "this branch's version history.");
+    }
+  }
+
+  restoreStartupBusRouting(startupVersionState ? &*startupVersionState
+                                               : nullptr);
+
+  const int queuedPlugins = startupPluginBatch_ ? startupPluginBatch_->total : 0;
+  startupPluginBatch_->accepting = false;
+  releaseStartupPluginBatchBarrier();
+
+  pushMixerState(false);
+
+  if (!startupPluginQueue_.empty()) {
+    safeCallAsync([this]() { pumpNextStartupPlugin(); });
+  }
+  return queuedPlugins;
+}
+
 void MainComponent::initPluginsAndStrips() {
   // Load plugins and strips from database
   addInitMessage("Loading plugins...");
 
-  // Coalesce startup plug-in completion notifications so restoring dozens of
-  // instruments doesn't trigger a pushMixerState() + scheduleStateRebuild()
-  // storm on every single slot.
-  startupPluginBatch_ = std::make_shared<StartupPluginBatch>();
-  startupPluginBatch_->active = true;
-  startupPluginBatch_->pending = 1; // Construction barrier until queueing finishes.
-
-  // Load persisted plugin listener capabilities
+  // Load persisted plugin listener capabilities & cached VST3 descriptions.
   listenerCapableUids_ = db_.loadListenerCapableUids();
   if (!listenerCapableUids_.empty()) {
     std::cerr << "[MainComponent] Loaded " << listenerCapableUids_.size()
               << " listener-capable plugin UIDs from DB" << std::endl;
   }
+  restorePluginCacheFromDB();
 
-  // Normal load from SQLite
-  loadStripsFromDB();
+  // If Dorico already connected early and announced a different valid project
+  // version, jump straight to restoring that project instead of queueing and
+  // immediately discarding the previous session's plug-ins. If that direct
+  // restore fails, fall back cleanly to restoring the previous session DB so
+  // we never leave the mixer empty and overwrite session rows on quit.
+  std::optional<versioning::VersionId> directDoricoTargetVersion;
+  if (pendingDoricoProject_ && versionStore_) {
+    const auto &req = *pendingDoricoProject_;
+    const auto target = versionStore_->resolveProjectRestoreTarget(
+        req.branchId, req.versionId, req.legacyBranchName);
+    if (target && (target->branchId != currentBranchId_ ||
+                   target->versionId != currentVersionId_)) {
+      directDoricoTargetVersion = target->versionId;
+    }
+  }
+
+  int queuedPlugins = 0;
+  if (directDoricoTargetVersion) {
+    logStartupPhase(
+        "Attempting direct Dorico restore (skipping previous session strips)");
+    projectRestoreReady_ = true;
+    const auto request = std::move(*pendingDoricoProject_);
+    pendingDoricoProject_.reset();
+    restoreDoricoProject(request.legacyBranchName, request.branchId,
+                         request.versionId);
+    if (unresolvedProject_.has_value() ||
+        currentVersionId_ != *directDoricoTargetVersion) {
+      logStartupPhase(
+          "Direct Dorico restore did not switch; falling back to session DB");
+      queuedPlugins = restoreSessionFromDB();
+    }
+  } else {
+    queuedPlugins = restoreSessionFromDB();
+    projectRestoreReady_ = true;
+    if (pendingDoricoProject_) {
+      const auto request = std::move(*pendingDoricoProject_);
+      pendingDoricoProject_.reset();
+      restoreDoricoProject(request.legacyBranchName, request.branchId,
+                           request.versionId);
+    }
+  }
 
   // Refresh the catalog only after the cached catalog has been restored and
-  // used to start strip restoration.  Running these concurrently made both
+  // used to queue strip restoration. Running these concurrently made both
   // paths mutate KnownPluginList at once during startup.
   std::cerr << "[Startup] Auto-scanning for VST3 plugins..." << std::endl;
   pluginScanner_.scanIncrementalAsync(db_, [this]() {
@@ -1661,41 +1784,6 @@ void MainComponent::initPluginsAndStrips() {
     juce::String json = pluginScanner_.getPluginListAsJson();
     broadcastMessage("setPluginList", juce::JSON::fromString(json));
   });
-
-  // Chairs/layers are the sole live routing model. An empty chair roster
-  // intentionally produces an empty mixer rather than reviving legacy strips.
-  syncMixerToLayers();
-
-  // Existing branch heads predate routing snapshots. Make the one-time
-  // upgrade visible as an unsaved change so the next Fiddle or Dorico save
-  // records even an intentionally empty chair roster.
-  std::optional<versioning::FiddleState> startupVersionState;
-  if (versionStore_ && !currentVersionId_.empty()) {
-    const auto version = versionStore_->getVersion(currentVersionId_);
-    startupVersionState =
-        version ? versionStore_->getState(version->stateHash) : std::nullopt;
-    if (startupVersionState &&
-        startupVersionState->routingState.schemaVersion == 0) {
-      stateManager_.markDirty();
-      broadcastMessage("setDirtyState", true);
-      pushLogMessage("<b>[Upgrade]</b> Save once to add chair/layer data to "
-                     "this branch's version history.");
-    }
-  }
-
-  restoreStartupBusRouting(startupVersionState ? &*startupVersionState : nullptr);
-
-  pushMixerState(false);
-
-  releaseStartupPluginBatchBarrier();
-
-  projectRestoreReady_ = true;
-  if (pendingDoricoProject_) {
-    const auto request = std::move(*pendingDoricoProject_);
-    pendingDoricoProject_.reset();
-    restoreDoricoProject(request.legacyBranchName, request.branchId,
-                         request.versionId);
-  }
 
   // Build initial shadow state blob
   scheduleStateRebuild();
@@ -1708,8 +1796,7 @@ void MainComponent::initPluginsAndStrips() {
   // Wait for the WebView to signal it's ready before dismissing splash
   addInitMessage("Preparing interface...");
   logStartupPhase("initPluginsAndStrips (startup complete, " +
-                  juce::String(startupPluginBatch_ ? startupPluginBatch_->total : 0) +
-                  " plugins queued)");
+                  juce::String(queuedPlugins) + " plugins queued)");
 }
 
 bool MainComponent::saveConfig(const std::optional<std::string> &newBranchName) {
@@ -1739,6 +1826,7 @@ bool MainComponent::saveConfig(const std::optional<std::string> &newBranchName) 
 
   currentBranchId_ = result.branchId;
   currentVersionId_ = result.versionId;
+  persistActiveVersionIdentity();
   stateManager_.setCurrentBranchId(result.branchId);
   stateManager_.setConfigName(juce::String(result.branchName));
   isDetached_ = versionStore_->getBranchHead(result.branchId) !=
@@ -2053,18 +2141,115 @@ void MainComponent::noteStartupPluginSettled(
 void MainComponent::releaseStartupPluginBatchBarrier() {
   if (!startupPluginBatch_ || !startupPluginBatch_->active)
     return;
-  auto batch = startupPluginBatch_;
-  if (--batch->pending == 0) {
-    batch->active = false;
+  noteStartupPluginSettled(startupPluginBatch_, false, false);
+}
+
+void MainComponent::cancelStartupPluginQueue() {
+  ++startupPluginQueueGeneration_;
+  startupPluginQueue_.clear();
+  if (startupPluginBatch_) {
+    startupPluginBatch_->active = false;
+    startupPluginBatch_->accepting = false;
     startupPluginBatch_.reset();
-    if (batch->total > 0) {
-      logStartupPhase("All startup plugins settled (" +
-                      juce::String(batch->succeeded) + " loaded, " +
-                      juce::String(batch->failed) + " failed / " +
-                      juce::String(batch->total) + " total)");
-      pushMixerState(false);
-      scheduleStateRebuild();
+  }
+}
+
+bool MainComponent::isStartupPluginLoading() const {
+  return (startupPluginBatch_ && startupPluginBatch_->active) ||
+         !startupPluginQueue_.empty() || startupPluginLoadInFlight_;
+}
+
+void MainComponent::pumpNextStartupPlugin() {
+  if (startupPluginLoadInFlight_)
+    return;
+
+  while (!startupPluginQueue_.empty()) {
+    auto req = std::move(startupPluginQueue_.front());
+    startupPluginQueue_.pop_front();
+    if (req.queueGeneration != startupPluginQueueGeneration_ || !req.batch ||
+        !req.batch->active)
+      continue;
+
+    auto *strip = mixer_.getStrip(req.stripId);
+    if (!strip || strip->pluginLoadGeneration() != req.expectedSlotGeneration) {
+      noteStartupPluginSettled(req.batch, false, false);
+      continue;
     }
+
+    startupPluginLoadInFlight_ = true;
+    const auto stripId = req.stripId;
+    const auto queueGen = req.queueGeneration;
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+
+    struct QueueTicket {
+      juce::Component::SafePointer<MainComponent> owner;
+      std::shared_ptr<StartupPluginBatch> batch;
+      uint64_t queueGen = 0;
+      bool settled = false;
+      void completeOnMessageThread(bool countedResult, bool success) {
+        if (settled)
+          return;
+        settled = true;
+        if (owner == nullptr)
+          return;
+        owner->startupPluginLoadInFlight_ = false;
+        owner->noteStartupPluginSettled(batch, countedResult, success);
+        if (queueGen == owner->startupPluginQueueGeneration_ &&
+            !owner->startupPluginQueue_.empty()) {
+          owner->safeCallAsync([o = owner]() {
+            if (o != nullptr)
+              o->pumpNextStartupPlugin();
+          });
+        }
+      }
+      ~QueueTicket() {
+        if (settled)
+          return;
+        if (auto *mm = juce::MessageManager::getInstanceWithoutCreating();
+            mm && mm->isThisTheMessageThread()) {
+          completeOnMessageThread(false, false);
+        } else if (mm) {
+          settled = true;
+          juce::MessageManager::callAsync(
+              [o = owner, b = batch, g = queueGen]() {
+                if (o == nullptr)
+                  return;
+                o->startupPluginLoadInFlight_ = false;
+                o->noteStartupPluginSettled(b, false, false);
+                if (g == o->startupPluginQueueGeneration_ &&
+                    !o->startupPluginQueue_.empty())
+                  o->pumpNextStartupPlugin();
+              });
+        }
+      }
+    };
+
+    auto ticket = std::make_shared<QueueTicket>();
+    ticket->owner = safeThis;
+    ticket->batch = req.batch;
+    ticket->queueGen = queueGen;
+
+    strip->loadPlugin(
+        req.description, mixer_.getFormatManager(),
+        [safeThis, stripId, ticket](bool success) {
+          if (safeThis == nullptr)
+            return;
+          auto *currentStrip = safeThis->mixer_.getStrip(stripId);
+          if (currentStrip != nullptr && success) {
+            (void)currentStrip->consumePluginChangeNotification();
+            (void)currentStrip->consumePluginExplicitEditNotification();
+            (void)currentStrip
+                ->consumePluginNonParameterStateChangeNotification();
+            safeThis->pluginFingerprints_[stripId] = {
+                currentStrip->pluginUid,
+                currentStrip->pluginParameterFingerprint()};
+            safeThis->pluginStateSettleUntilMs_[stripId] =
+                juce::Time::getMillisecondCounter() + kPluginStateSettleMs;
+          }
+          ticket->completeOnMessageThread(true, success);
+        },
+        req.state);
+    return;
   }
 }
 
@@ -2091,58 +2276,37 @@ void MainComponent::restoreStripPlugin(
   }
 
   if (matchedDescription) {
-    const auto stripId = strip.id;
-    juce::Component::SafePointer<MainComponent> safeThis(this);
-    std::shared_ptr<StartupPluginBatch> batch =
-        (startupPluginBatch_ && startupPluginBatch_->active)
-            ? startupPluginBatch_
-            : nullptr;
-
-    // RAII ticket ensures superseded/cancelled loads still release the startup
-    // batch barrier if HostedPluginSlot drops the callback.
-    struct BatchTicket {
-      juce::Component::SafePointer<MainComponent> owner;
-      std::shared_ptr<StartupPluginBatch> batch;
-      bool settled = false;
-      void finish(bool countedResult, bool success) {
-        if (settled || !batch)
-          return;
-        settled = true;
-        if (owner != nullptr)
-          owner->noteStartupPluginSettled(batch, countedResult, success);
-      }
-      ~BatchTicket() {
-        if (settled || !batch)
-          return;
-        settled = true;
-        if (auto *mm = juce::MessageManager::getInstanceWithoutCreating();
-            mm && mm->isThisTheMessageThread()) {
-          if (owner != nullptr)
-            owner->noteStartupPluginSettled(batch, false, false);
-        } else if (mm) {
-          juce::MessageManager::callAsync([o = owner, b = batch]() {
-            if (o != nullptr)
-              o->noteStartupPluginSettled(b, false, false);
-          });
-        }
-      }
-    };
-    std::shared_ptr<BatchTicket> ticket;
-    if (batch) {
-      ++batch->total;
-      ++batch->pending;
-      ticket = std::make_shared<BatchTicket>();
-      ticket->owner = safeThis;
-      ticket->batch = batch;
+    // During startup restore, pace plug-in creation 1-at-a-time through a
+    // cancellable queue so UI/WebView/AgentControl/Dorico events interleave
+    // cleanly and project switches cancel queued loads in 0ms.
+    if (startupPluginBatch_ && startupPluginBatch_->active &&
+        startupPluginBatch_->accepting) {
+      strip.markPluginLoading(*matchedDescription, state);
+      ++startupPluginBatch_->total;
+      ++startupPluginBatch_->pending;
+      QueuedStartupPluginLoad req;
+      req.stripId = strip.id;
+      req.pluginUid = pluginUid;
+      req.description = *matchedDescription;
+      req.state = state;
+      req.expectedSlotGeneration = strip.pluginLoadGeneration();
+      req.queueGeneration = startupPluginQueueGeneration_;
+      req.batch = startupPluginBatch_;
+      startupPluginQueue_.push_back(std::move(req));
+      return;
     }
 
+    const auto stripId = strip.id;
+    juce::Component::SafePointer<MainComponent> safeThis(this);
     strip.loadPlugin(
         *matchedDescription, mixer_.getFormatManager(),
-        [safeThis, stripId, pluginUid, state, ticket](bool success) {
+        [safeThis, stripId, pluginUid, state](bool success) {
           if (safeThis == nullptr)
             return;
           auto *currentStrip = safeThis->mixer_.getStrip(stripId);
-          if (currentStrip != nullptr && success) {
+          if (currentStrip == nullptr)
+            return;
+          if (success) {
             (void)currentStrip->consumePluginChangeNotification();
             (void)currentStrip->consumePluginExplicitEditNotification();
             (void)currentStrip
@@ -2153,14 +2317,8 @@ void MainComponent::restoreStripPlugin(
             safeThis->pluginStateSettleUntilMs_[stripId] =
                 juce::Time::getMillisecondCounter() + kPluginStateSettleMs;
           }
-          if (ticket && ticket->batch && ticket->batch->active) {
-            ticket->finish(true, success);
-            return;
-          }
-          if (currentStrip != nullptr) {
-            safeThis->pushMixerState(false);
-            safeThis->scheduleStateRebuild();
-          }
+          safeThis->pushMixerState(false);
+          safeThis->scheduleStateRebuild();
         },
         state);
     return;
@@ -2370,9 +2528,9 @@ void MainComponent::pollPluginStateChanges() {
   }
 }
 
-void MainComponent::loadStripsFromDB() {
-  mixer_.setProjectSettings(ProjectSettings::deserialize(
-      db_.loadSetting("project_settings")));
+void MainComponent::restorePluginCacheFromDB() {
+  if (pluginScanner_.getPluginCount() > 0)
+    return;
   // Try new plugin_cache table first
   auto cachedPlugins = db_.loadPluginCache();
   if (!cachedPlugins.empty()) {
@@ -2393,6 +2551,12 @@ void MainComponent::loadStripsFromDB() {
       }
     }
   }
+}
+
+void MainComponent::loadStripsFromDB() {
+  mixer_.setProjectSettings(ProjectSettings::deserialize(
+      db_.loadSetting("project_settings")));
+  restorePluginCacheFromDB();
 
   std::unordered_map<int, juce::PluginDescription> pluginsByUid;
   for (const auto &description :
@@ -2618,6 +2782,7 @@ ProjectRestoreService &MainComponent::projectRestoreService() {
     };
     callbacks.finished = [this] {
       saveAllStripsToDB();
+      persistActiveVersionIdentity();
       pushMixerState(false);
       pushGroupBusState();
       pushMasterAudioState();
@@ -2644,12 +2809,6 @@ void MainComponent::reportInexactChairRouting(const std::vector<std::string> &ch
 }
 
 bool MainComponent::applyVersionState(const versioning::FiddleState &state) {
-  // Superseding startup plugin loads with a project/version restore cancels
-  // the startup progress batch so ProjectRestoreService owns completion.
-  if (startupPluginBatch_) {
-    startupPluginBatch_->active = false;
-    startupPluginBatch_.reset();
-  }
   const auto result = projectRestoreService().restore(state);
   if (!result.accepted) {
     // A failed pre-chair restore may still have added maps; they are
@@ -2659,6 +2818,13 @@ bool MainComponent::applyVersionState(const versioning::FiddleState &state) {
     pushLogMessage("<b>[Restore]</b> Failed: " + juce::String(result.error), true);
     return false;
   }
+  // Only cancel any remaining queued startup loads and clear the persisted
+  // session version identity once the restore was accepted (if rejected,
+  // existing strips continue loading untouched). The new identity will be
+  // persisted in ProjectRestoreService's callbacks.finished after
+  // saveAllStripsToDB() writes matching strip rows.
+  cancelStartupPluginQueue();
+  clearActiveVersionIdentity();
   undoManager_.clear();
   if (!result.restoredTopology)
     mixer_.syncStripsToInstruments(masterList_);
@@ -2713,6 +2879,13 @@ bool MainComponent::loadStoredVersion(const versioning::VersionId &versionId,
     stateManager_.setCurrentBranchId(branchId);
     stateManager_.setConfigName(juce::String(branch->first));
   }
+  // Do not persist last_branch_id/last_version_id here while
+  // ProjectRestoreService is still loading asynchronously; callbacks.finished
+  // persists the identity right after saveAllStripsToDB() commits matching
+  // strip rows. If the restore already completed synchronously (0 plugins),
+  // persist now.
+  if (!projectRestoreService_ || !projectRestoreService_->isLoading())
+    persistActiveVersionIdentity();
 
   const bool needsRoutingUpgrade =
       versionIsHead && state->routingState.schemaVersion == 0;
@@ -3015,6 +3188,7 @@ void MainComponent::setRestoreReport(const juce::var &report) {
 
 MainComponent::~MainComponent() {
   stopTimer();
+  cancelStartupPluginQueue();
   if (startupBackgroundCancel_)
     startupBackgroundCancel_->store(true, std::memory_order_relaxed);
   startupBackgroundPool_.removeAllJobs(true, 10000);
@@ -3030,7 +3204,11 @@ MainComponent::~MainComponent() {
   std::cerr << "[MainComponent] Destructor Invoked. Saving to SQLite..."
             << std::endl;
   try {
+    const bool restoreInFlight =
+        projectRestoreService_ && projectRestoreService_->isLoading();
     saveAllStripsToDB();
+    if (!restoreInFlight)
+      persistActiveVersionIdentity();
     std::cerr << "[MainComponent] State saved successfully to SQLite"
               << std::endl;
   } catch (const std::exception &e) {
