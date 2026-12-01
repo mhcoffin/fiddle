@@ -45,6 +45,7 @@
     import { captureChairLevel, planLockedLayerChange } from "./lockedGroupGain.js";
     import { kitColumns, linkedKitLayers, orderChairsWithKits } from "./kitModel.js";
     import { projectSaveButton } from "./projectSaveUi.js";
+    import { isStripPluginLoading, pluginLoadingSummary } from "./pluginLoading.js";
 
     let meters = $state(parseMixerMeters(null));
 
@@ -56,6 +57,7 @@
     } = $props();
 
     let strips = $state([]);
+    let pluginLoadProgress = $derived(pluginLoadingSummary(strips));
     let undoState = $state({ canUndo: false, canRedo: false, undoDescription: "", redoDescription: "" });
     let availableInputs = $state([]);
     let scannedPlugins = $state([]);
@@ -1215,6 +1217,7 @@ groupMasters = Object.fromEntries((state.lockedChairIds || []).map(id => [id, { 
                                                 class="channel-strip"
                                                 class:selected={selectedIds.has(strip.id)}
                                                 class:suppressed={!isAudible(strip) || chairSilenced(chairBusById.get(instrGroup.chairBusId))}
+                                                class:plugin-loading={isStripPluginLoading(strip)}
                                                 class:inactive={strip.active === false}
                                                 onclick={(e) => e.stopPropagation()}
                                             >
@@ -1275,6 +1278,16 @@ groupMasters = Object.fromEntries((state.lockedChairIds || []).map(id => [id, { 
                                                             aria-pressed={Boolean(strip.instrumentEditorOpen)}
                                                             title={`${strip.instrumentEditorOpen ? "Hide" : "Edit"} ${getPluginName(strip) || "VST instrument"}; use Edit details to change the player`}
                                                         >{strip.instrumentEditorOpen ? "Hide VSTi" : "Edit VSTi"}</button>
+                                                    {:else if isStripPluginLoading(strip)}
+                                                        <button
+                                                            class="vsti-loading-btn"
+                                                            disabled
+                                                            aria-busy="true"
+                                                            title={`Loading ${getPluginName(strip) || "VST instrument"}…`}
+                                                        >
+                                                            <span class="vsti-spinner" aria-hidden="true"></span>
+                                                            <span>{stripSize === "compact" ? "Loading" : "Loading…"}</span>
+                                                        </button>
                                                     {:else if strip.pluginUid && (strip.pluginStatus === "missing" || strip.pluginStatus === "failed")}
                                                         <button
                                                             class="attention"
@@ -1696,6 +1709,17 @@ groupMasters = Object.fromEntries((state.lockedChairIds || []).map(id => [id, { 
             {/if}
         </div>
         <div class="toolbar-right">
+            {#if pluginLoadProgress.active}
+                <span
+                    class="loading-plugins-pill"
+                    role="status"
+                    aria-live="polite"
+                    title={`Loading VST instruments (${pluginLoadProgress.loaded} of ${pluginLoadProgress.total} ready)`}
+                >
+                    <span class="vsti-spinner" aria-hidden="true"></span>
+                    <span>Loading {pluginLoadProgress.loaded}/{pluginLoadProgress.total}</span>
+                </span>
+            {/if}
             <MetronomeWarning />
             <TemplateStatusPill chairCount={chairs.length} />
             <AudioDiagnostics />
@@ -2478,6 +2502,7 @@ groupMasters = Object.fromEntries((state.lockedChairIds || []).map(id => [id, { 
         padding: 6px 8px 12px;
         gap: 6px;
         overflow: hidden;
+        transition: opacity 180ms ease;
     }
     .channel-strip:hover {
         background: #151d2e;
@@ -2825,6 +2850,15 @@ groupMasters = Object.fromEntries((state.lockedChairIds || []).map(id => [id, { 
         opacity: 1;
     }
 
+    /* Strip whose VST instrument is still loading: dim surrounding controls while
+       keeping the VSTi spinner crisp and all mixer controls interactive. */
+    .channel-strip > * {
+        transition: opacity 180ms ease;
+    }
+    .channel-strip.plugin-loading > :not(.ch-instrument-section) {
+        opacity: 0.55;
+    }
+
     /* Inactive strip (library deactivated) — stronger dimming */
     .channel-strip.inactive {
         opacity: 0.35;
@@ -3020,10 +3054,50 @@ groupMasters = Object.fromEntries((state.lockedChairIds || []).map(id => [id, { 
         white-space: nowrap;
         cursor: pointer;
     }
-    .ch-instrument-summary button:hover,
+    .ch-instrument-summary button:hover:not(:disabled),
     .ch-instrument-summary select:hover {
         border-color: #7dd3fc;
         color: #e0f2fe;
+    }
+    .ch-instrument-summary button.vsti-loading-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 5px;
+        border-color: #27486a;
+        background: #132338;
+        color: #bae6fd;
+        cursor: default;
+    }
+    .loading-plugins-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 9px;
+        border: 1px solid #27486a;
+        border-radius: 999px;
+        background: #132338;
+        color: #bae6fd;
+        font-size: 0.72rem;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+    }
+    .vsti-spinner {
+        width: 10px;
+        height: 10px;
+        flex-shrink: 0;
+        border-radius: 50%;
+        border: 1.5px solid rgba(186, 230, 253, 0.28);
+        border-top-color: #38bdf8;
+        animation: vsti-spin 0.8s linear infinite;
+    }
+    @keyframes vsti-spin {
+        to { transform: rotate(360deg); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        .channel-strip, .channel-strip > * { transition: none; }
+        .vsti-spinner { animation: none; border-color: #38bdf8; }
     }
     .ch-fx-zone {
         display: flex;

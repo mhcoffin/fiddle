@@ -209,28 +209,19 @@ MainComponent::MainComponent()
   setupJsHandlers();
   webViewBridge_.setup();
 
-  // Add webComponent with zero-size bounds so the native WKWebView peer
-  // is created immediately and starts loading in parallel with C++ init.
-  // Zero-size means the splash screen remains visible underneath.
+  // Show the main WebView at full bounds immediately so the mixer UI appears
+  // right away (with per-strip loading indicators) instead of a splash screen.
   addAndMakeVisible(webViewBridge_.getMainWebComponent());
-  webViewBridge_.getMainWebComponent().setBounds(0, 0, 0, 0);
 
   setSize(800, 600);
 
-  // Kick off phased async initialization so the splash screen can paint
-  // between steps.
-  addInitMessage("Starting up...");
+  // Kick off phased async initialization.
   safeCallAsync([this]() { initializeApp(); });
 
   // Initialize the bridge for UI testing on the main window using port 9223
   jsTestBridge_ = std::make_unique<JsTestBridge>(
       webViewBridge_.getMainWebComponent(), 9223);
   logStartupPhase("MainComponent ctor");
-}
-
-void MainComponent::addInitMessage(const juce::String &msg) {
-  initMessages_.add(msg);
-  repaint();
 }
 
 void MainComponent::initializeApp() {
@@ -442,7 +433,6 @@ void MainComponent::ensureExpressionMapIndexLoaded() {
 }
 
 void MainComponent::initLuaPlugins() {
-  addInitMessage("Initializing Lua plugin system...");
   // Scan bundled plugins (in app bundle next to executable)
   auto exeFile =
       juce::File::getSpecialLocation(juce::File::currentExecutableFile);
@@ -462,7 +452,6 @@ void MainComponent::initLuaPlugins() {
 
 void MainComponent::initExpressionMapLibrary() {
   // Load Expression Map from .doricolib
-  addInitMessage("Loading expression map...");
   juce::File exeFile =
       juce::File::getSpecialLocation(juce::File::currentExecutableFile);
   juce::File doricolibFile =
@@ -506,7 +495,6 @@ void MainComponent::initExpressionMapLibrary() {
 
 void MainComponent::initMidiServer() {
   // Set up note/MIDI callbacks, server, and start listening
-  addInitMessage("Starting MIDI server...");
   {
     // Start the harmonic analysis service (HMM-based key/chord detection)
     // and wire it to the mixer. The service is owned by MainComponent;
@@ -1275,7 +1263,6 @@ void MainComponent::initMidiServer() {
 
 void MainComponent::initAudioDevice() {
   // Initialize audio device for driving VST3 plugins
-  addInitMessage("Initializing audio device...");
   {
     renderAhead_ = std::make_unique<RenderAheadEngine>(mixer_, audioDiagnostics_,
         juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
@@ -1330,8 +1317,6 @@ void MainComponent::initAudioDevice() {
 }
 
 void MainComponent::initDatabase() {
-  addInitMessage("Opening database...");
-
   // Open SQLite database
   auto dbFile = FiddleConfig::getAppDataDir().getChildFile("fiddle.db");
   db_.open(dbFile);
@@ -1720,9 +1705,6 @@ int MainComponent::restoreSessionFromDB() {
 }
 
 void MainComponent::initPluginsAndStrips() {
-  // Load plugins and strips from database
-  addInitMessage("Loading plugins...");
-
   // Load persisted plugin listener capabilities & cached VST3 descriptions.
   listenerCapableUids_ = db_.loadListenerCapableUids();
   if (!listenerCapableUids_.empty()) {
@@ -1793,8 +1775,20 @@ void MainComponent::initPluginsAndStrips() {
 
   initAgentControl();
 
-  // Wait for the WebView to signal it's ready before dismissing splash
-  addInitMessage("Preparing interface...");
+  // If the main WebView finished mounting before initDatabase()/initPluginsAndStrips(),
+  // push the freshly loaded catalog/branch/chair/plugin-cache metadata now.
+  if (webViewBridge_.isLoaded()) {
+    if (pluginScanner_.getPluginCount() > 0) {
+      broadcastMessage(
+          "setPluginList",
+          juce::JSON::fromString(pluginScanner_.getPluginListAsJson()));
+    }
+    pushBranches();
+    pushCurrentVersion();
+    pushChairState();
+    broadcastTemplateDirty();
+  }
+
   logStartupPhase("initPluginsAndStrips (startup complete, " +
                   juce::String(queuedPlugins) + " plugins queued)");
 }
@@ -2152,11 +2146,6 @@ void MainComponent::cancelStartupPluginQueue() {
     startupPluginBatch_->accepting = false;
     startupPluginBatch_.reset();
   }
-}
-
-bool MainComponent::isStartupPluginLoading() const {
-  return (startupPluginBatch_ && startupPluginBatch_->active) ||
-         !startupPluginQueue_.empty() || startupPluginLoadInFlight_;
 }
 
 void MainComponent::pumpNextStartupPlugin() {
@@ -3937,36 +3926,12 @@ void MainComponent::timerCallback() {
 }
 
 void MainComponent::paint(juce::Graphics &g) {
-  if (!initComplete_) {
-    // Dark splash screen matching the web UI color scheme
-    g.fillAll(juce::Colour(0xff020617));
-
-    // "Initializing" title
-    g.setFont(juce::Font(juce::FontOptions(28.0f)));
-    g.setColour(juce::Colour(0xff94a3b8));
-    auto bounds = getLocalBounds();
-    g.drawText("Initializing", bounds.removeFromTop(80),
-               juce::Justification::centredBottom, false);
-
-    // Bullet-point status messages
-    g.setFont(juce::Font(juce::FontOptions(14.0f)));
-    g.setColour(juce::Colour(0xff64748b));
-    auto msgArea = getLocalBounds().reduced(40, 0).withTrimmedTop(100);
-    for (int i = 0; i < initMessages_.size(); ++i) {
-      auto line = msgArea.removeFromTop(22);
-      g.drawText(juce::String(juce::CharPointer_UTF8("\xe2\x80\xa2")) + "  " +
-                     initMessages_[i],
-                 line, juce::Justification::centredLeft, true);
-    }
-  } else {
-    g.fillAll(
-        getLookAndFeel().findColour(juce::ResizableWindow::backgroundColourId));
-  }
+  // Match the web UI's dark background while WKWebView renders its first frame.
+  g.fillAll(juce::Colour(0xff020617));
 }
 
 void MainComponent::resized() {
-  if (initComplete_)
-    webViewBridge_.getMainWebComponent().setBounds(getLocalBounds());
+  webViewBridge_.getMainWebComponent().setBounds(getLocalBounds());
 }
 
 void MainComponent::audioDeviceAboutToStart(juce::AudioIODevice *device) {
@@ -4850,7 +4815,7 @@ void MainComponent::setupJsHandlers() {
     }
 
     // Restore saved main window mode.
-    if (!isHistoryWindow) {
+    if (!isHistoryWindow && db_.isOpen()) {
       auto mws = db_.loadWindowSettings("main");
       juce::String mode = mws.mode;
       broadcastMessage("setMainMode", juce::var(mode));
@@ -4868,13 +4833,6 @@ void MainComponent::setupJsHandlers() {
     if (!isHistoryWindow) {
       pushBranches();
       pushCurrentVersion();
-    }
-
-    // Reveal the WebView now that it's fully loaded
-    if (!isHistoryWindow) {
-      initComplete_ = true;
-      webViewBridge_.getMainWebComponent().setBounds(getLocalBounds());
-      repaint();
     }
     return;
   });

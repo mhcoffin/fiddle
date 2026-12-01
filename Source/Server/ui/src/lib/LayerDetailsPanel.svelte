@@ -2,6 +2,7 @@
     import MapPicker from "./MapPicker.svelte";
     import { playAsChoices } from "./percussionMaps.js";
     import LuaScriptCard from "./LuaScriptCard.svelte";
+    import { isStripPluginLoading } from "./pluginLoading.js";
 
     let {
         strip,
@@ -106,6 +107,11 @@
                     </div>
                     {#if strip.hasPlugin}
                         <button onclick={onShowInstrument}>Edit instrument</button>
+                    {:else if isStripPluginLoading(strip)}
+                        <button class="loading-btn" disabled aria-busy="true">
+                            <span class="spinner" aria-hidden="true"></span>
+                            <span>Loading…</span>
+                        </button>
                     {:else if strip.pluginUid && (strip.pluginStatus === "missing" || strip.pluginStatus === "failed")}
                         <button class="attention" onclick={() => onSetPlugin(strip.pluginUid)}>Retry instrument</button>
                     {/if}
@@ -314,6 +320,11 @@
     .warning { border: 1px solid #991b1b; background: rgba(127, 29, 29, 0.22); color: #fecaca; }
     .empty { margin-bottom: 12px; border: 1px dashed #334155; color: #94a3b8; text-align: center; }
     .attention { border-color: #f59e0b; color: #fbbf24; }
+    .loading-btn { display: inline-flex; align-items: center; gap: 7px; border-color: #27486a; background: #132338; color: #bae6fd; opacity: 0.9; }
+    .loading-btn:disabled { opacity: 0.9; }
+    .spinner { width: 11px; height: 11px; flex-shrink: 0; border-radius: 50%; border: 1.5px solid rgba(186, 230, 253, 0.28); border-top-color: #38bdf8; animation: details-spin 0.8s linear infinite; }
+    @keyframes details-spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation: none; border-color: #38bdf8; } }
     .lua-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; }
     .danger-zone { justify-content: space-between; gap: 20px; }
     .danger-actions { justify-content: flex-end; gap: 10px; flex-wrap: wrap; }

@@ -323,7 +323,7 @@ private:
   // A coalesced live-state request takes precedence over balance-only edits.
   bool stateRebuildNeedsLiveCapture_ = false;
 
-  /// Initialization splash screen state
+  /// Startup timing & session identity helpers
   std::chrono::steady_clock::time_point startupStartTime_{
       std::chrono::steady_clock::now()};
   std::chrono::steady_clock::time_point startupPhaseTime_{startupStartTime_};
@@ -332,10 +332,7 @@ private:
   void persistActiveVersionIdentity();
   void clearActiveVersionIdentity();
   int restoreSessionFromDB();
-  bool initComplete_ = false;
   bool migratedToDag_ = false;
-  juce::StringArray initMessages_;
-  void addInitMessage(const juce::String &msg);
   void initializeApp();
   void initLuaPlugins();
   void initExpressionMapLibrary();
@@ -661,7 +658,6 @@ private:
   void releaseStartupPluginBatchBarrier();
   void pumpNextStartupPlugin();
   void cancelStartupPluginQueue();
-  bool isStartupPluginLoading() const;
 
   /// Counter for throttling plugin state polls (20ms timer × 100 = 2s).
   int pluginPollCounter_ = 0;
