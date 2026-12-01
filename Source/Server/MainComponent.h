@@ -653,6 +653,7 @@ private:
   std::deque<QueuedStartupPluginLoad> startupPluginQueue_;
   uint64_t startupPluginQueueGeneration_ = 0;
   bool startupPluginLoadInFlight_ = false;
+  bool startupPluginPumpStarted_ = false;
   void noteStartupPluginSettled(const std::shared_ptr<StartupPluginBatch> &batch,
                                 bool countedResult, bool success);
   void releaseStartupPluginBatchBarrier();

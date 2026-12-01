@@ -272,6 +272,8 @@ if(APPLE)
     target_sources(FiddleServer PRIVATE
         Source/Server/MacWindowMenu.mm
         Source/Server/MacWindowMenu.h
+        Source/Server/MacWebViewAppearance.mm
+        Source/Server/MacWebViewAppearance.h
         Source/Server/LaunchWindowPlacementMac.mm
     )
 endif()

@@ -1,4 +1,7 @@
 #include "WebViewBridge.h"
+#if JUCE_MAC
+#include "MacWebViewAppearance.h"
+#endif
 #include <iostream>
 
 namespace fiddle {
@@ -87,6 +90,9 @@ void WebViewBridge::setup() {
   }
 
   webViewLoaded_ = false;
+#if JUCE_MAC
+  configureDarkWebViewBackground(mainWebComponent_);
+#endif
   juce::String root = juce::WebBrowserComponent::getResourceProviderRoot();
   std::cerr << "[WebView] Navigating to: " << root << "index.html" << std::endl;
   mainWebComponent_.goToURL(root + "index.html");

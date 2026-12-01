@@ -1698,8 +1698,31 @@ int MainComponent::restoreSessionFromDB() {
 
   pushMixerState(false);
 
+  startupPluginPumpStarted_ = false;
   if (!startupPluginQueue_.empty()) {
-    safeCallAsync([this]() { pumpNextStartupPlugin(); });
+    const uint64_t queueGen = startupPluginQueueGeneration_;
+    juce::Component::SafePointer<MainComponent> safeThis(this);
+    if (webViewBridge_.isLoaded()) {
+      // Give WKWebView one display frame to paint the full dimmed mixer before
+      // the first blocking VST3 instantiation runs on the main thread.
+      juce::Timer::callAfterDelay(30, [safeThis, queueGen]() {
+        if (safeThis != nullptr &&
+            safeThis->startupPluginQueueGeneration_ == queueGen &&
+            !safeThis->startupPluginPumpStarted_)
+          safeThis->pumpNextStartupPlugin();
+      });
+    } else {
+      // Wait for signalReady (which starts pumping 30ms after first paint) so
+      // WKWebView's initial bundle load is never starved by VST3 creation;
+      // fall back after 1500ms if WebView takes unusually long.
+      juce::Timer::callAfterDelay(1500, [safeThis, queueGen]() {
+        if (safeThis != nullptr &&
+            safeThis->startupPluginQueueGeneration_ == queueGen &&
+            !safeThis->startupPluginPumpStarted_ &&
+            !safeThis->startupPluginQueue_.empty())
+          safeThis->pumpNextStartupPlugin();
+      });
+    }
   }
   return queuedPlugins;
 }
@@ -2140,6 +2163,7 @@ void MainComponent::releaseStartupPluginBatchBarrier() {
 
 void MainComponent::cancelStartupPluginQueue() {
   ++startupPluginQueueGeneration_;
+  startupPluginPumpStarted_ = false;
   startupPluginQueue_.clear();
   if (startupPluginBatch_) {
     startupPluginBatch_->active = false;
@@ -2151,6 +2175,7 @@ void MainComponent::cancelStartupPluginQueue() {
 void MainComponent::pumpNextStartupPlugin() {
   if (startupPluginLoadInFlight_)
     return;
+  startupPluginPumpStarted_ = true;
 
   while (!startupPluginQueue_.empty()) {
     auto req = std::move(startupPluginQueue_.front());
@@ -2185,8 +2210,11 @@ void MainComponent::pumpNextStartupPlugin() {
         owner->noteStartupPluginSettled(batch, countedResult, success);
         if (queueGen == owner->startupPluginQueueGeneration_ &&
             !owner->startupPluginQueue_.empty()) {
-          owner->safeCallAsync([o = owner]() {
-            if (o != nullptr)
+          // Yield one display frame (~16ms) between VST3 instantiations so
+          // AppKit/CoreAnimation and WKWebView paint smoothly instead of
+          // being starved by back-to-back CFRunLoopSource callAsync hops.
+          juce::Timer::callAfterDelay(16, [o = owner, g = queueGen]() {
+            if (o != nullptr && o->startupPluginQueueGeneration_ == g)
               o->pumpNextStartupPlugin();
           });
         }
@@ -2206,8 +2234,12 @@ void MainComponent::pumpNextStartupPlugin() {
                 o->startupPluginLoadInFlight_ = false;
                 o->noteStartupPluginSettled(b, false, false);
                 if (g == o->startupPluginQueueGeneration_ &&
-                    !o->startupPluginQueue_.empty())
-                  o->pumpNextStartupPlugin();
+                    !o->startupPluginQueue_.empty()) {
+                  juce::Timer::callAfterDelay(16, [o, g]() {
+                    if (o != nullptr && o->startupPluginQueueGeneration_ == g)
+                      o->pumpNextStartupPlugin();
+                  });
+                }
               });
         }
       }
@@ -4722,6 +4754,7 @@ void MainComponent::setupJsHandlers() {
       }
     } else {
       webViewBridge_.setLoaded(true);
+      logStartupPhase("WebView signalReady (main window mounted)");
       std::cerr << "[WebView] Handshake: Main window ready" << std::endl;
 
       pushLogMessage("<i>Server started and listening for connections...</i>");
@@ -4833,6 +4866,16 @@ void MainComponent::setupJsHandlers() {
     if (!isHistoryWindow) {
       pushBranches();
       pushCurrentVersion();
+      if (!startupPluginPumpStarted_ && !startupPluginQueue_.empty()) {
+        const uint64_t queueGen = startupPluginQueueGeneration_;
+        juce::Component::SafePointer<MainComponent> safeThis(this);
+        juce::Timer::callAfterDelay(30, [safeThis, queueGen]() {
+          if (safeThis != nullptr &&
+              safeThis->startupPluginQueueGeneration_ == queueGen &&
+              !safeThis->startupPluginPumpStarted_)
+            safeThis->pumpNextStartupPlugin();
+        });
+      }
     }
     return;
   });
