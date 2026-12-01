@@ -97,6 +97,8 @@ public:
   bool refreshPluginStateCaches();
   /// Freshly serialize every loaded insert for a frozen save snapshot.
   void capturePluginStateCaches();
+  /// Refresh only loaded inserts whose editor was opened or whose cache is empty.
+  void captureVisitedEditorStateCaches();
 
   /// Record current public parameter values as the clean baseline without
   /// serializing state or notifying the owner.

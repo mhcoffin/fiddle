@@ -47,6 +47,16 @@ AgentControlServer::AgentControlServer(juce::File descriptorFile,
       token_(juce::Uuid().toString()) {}
 
 AgentControlServer::~AgentControlServer() {
+  signalThreadShouldExit();
+  const int port = listeningPort_.load();
+  if (port > 0) {
+    // JUCE StreamingSocket::createListener(0, ...) leaves portNumber == 0, so
+    // listener_.close()'s internal wake-up connect targets port 0 and fails to
+    // interrupt accept() on macOS. Connect to the bound ephemeral port directly.
+    juce::StreamingSocket wake;
+    if (wake.connect("127.0.0.1", port, 200))
+      wake.close();
+  }
   listener_.close();
   stopThread(2000);
   removeOwnedDescriptor();
@@ -74,7 +84,7 @@ void AgentControlServer::run() {
   while (!threadShouldExit()) {
     std::unique_ptr<juce::StreamingSocket> socket(
         listener_.waitForNextConnection());
-    if (socket)
+    if (socket && !threadShouldExit())
       handleConnection(std::move(socket));
   }
 

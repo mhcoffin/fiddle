@@ -175,12 +175,44 @@ void testShutdownWhileClientStopsReading() {
   temp.deleteRecursively();
 }
 
+// An idle server bound to ephemeral port 0 must wake accept() promptly on
+// shutdown instead of waiting out stopThread(2000).
+void testIdleShutdownIsFast() {
+  auto temp = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                  .getNonexistentChildFile("fiddle-agent-control-idle", {}, false);
+  temp.createDirectory();
+  const auto descriptor = temp.getChildFile("agent-control.json");
+  auto server = std::make_unique<fiddle::AgentControlServer>(
+      descriptor,
+      [](const juce::String &, const juce::var &,
+         fiddle::AgentControlServer::Completion complete) {
+        complete(fiddle::AgentControlServer::Response::success());
+      });
+  server->startThread();
+  CHECK(waitUntil([&] {
+    return server->listeningPort() > 0 && descriptor.existsAsFile();
+  }));
+  // Give run() a moment to block inside waitForNextConnection().
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  const auto start = std::chrono::steady_clock::now();
+  server.reset();
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - start);
+  if (elapsed.count() >= 500)
+    std::cerr << "Idle shutdown took " << elapsed.count() << " ms" << std::endl;
+  CHECK(elapsed.count() < 500);
+  CHECK(!descriptor.existsAsFile());
+  temp.deleteRecursively();
+}
+
 } // namespace
 
 int main() {
   std::cout << "===== Agent Control Server Tests =====" << std::endl;
   testAuthenticatedRequestAndDescriptorLifecycle();
   testShutdownWhileClientStopsReading();
+  testIdleShutdownIsFast();
   std::cout << "Passed: " << passed << std::endl;
   std::cout << "Failed: " << failed << std::endl;
   return failed == 0 ? 0 : 1;

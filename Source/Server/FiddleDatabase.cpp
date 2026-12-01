@@ -55,6 +55,40 @@ void FiddleDatabase::close() {
   }
 }
 
+FiddleDatabase::ScopedSavepoint::ScopedSavepoint(FiddleDatabase &db,
+                                                 const char *name)
+    : db_(db), name_(name) {
+  std::lock_guard<std::mutex> lock(db_.mutex_);
+  if (!db_.db_ || !name_ || *name_ == '\0')
+    return;
+  const std::string sql = std::string("SAVEPOINT ") + name_;
+  active_ = db_.exec(sql.c_str());
+}
+
+void FiddleDatabase::ScopedSavepoint::commit() {
+  if (!active_)
+    return;
+  active_ = false;
+  std::lock_guard<std::mutex> lock(db_.mutex_);
+  if (!db_.db_)
+    return;
+  const std::string sql = std::string("RELEASE SAVEPOINT ") + name_;
+  db_.exec(sql.c_str());
+}
+
+FiddleDatabase::ScopedSavepoint::~ScopedSavepoint() {
+  if (!active_)
+    return;
+  active_ = false;
+  std::lock_guard<std::mutex> lock(db_.mutex_);
+  if (!db_.db_)
+    return;
+  const std::string rollbackSql = std::string("ROLLBACK TO SAVEPOINT ") + name_;
+  db_.exec(rollbackSql.c_str());
+  const std::string releaseSql = std::string("RELEASE SAVEPOINT ") + name_;
+  db_.exec(releaseSql.c_str());
+}
+
 void FiddleDatabase::createSchema() {
   exec(R"(
     CREATE TABLE IF NOT EXISTS strips (
@@ -882,7 +916,7 @@ void FiddleDatabase::saveStripAudio(const juce::String &stripId,
   if (!db_)
     return;
 
-  sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+  sqlite3_exec(db_, "SAVEPOINT save_strip_audio", nullptr, nullptr, nullptr);
   sqlite3_stmt *balanceStatement = nullptr;
   if (sqlite3_prepare_v2(db_, "UPDATE strips SET balance = ? WHERE id = ?", -1,
                         &balanceStatement, nullptr) == SQLITE_OK) {
@@ -958,7 +992,7 @@ void FiddleDatabase::saveStripAudio(const juce::String &stripId,
     saveRack(snapshot.postFaderInserts, 1);
   }
   sqlite3_finalize(insertStatement);
-  sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr);
+  sqlite3_exec(db_, "RELEASE SAVEPOINT save_strip_audio", nullptr, nullptr, nullptr);
 }
 
 void FiddleDatabase::saveMasterAudio(const MasterAudioSnapshot &snapshot) {
@@ -966,7 +1000,7 @@ void FiddleDatabase::saveMasterAudio(const MasterAudioSnapshot &snapshot) {
   if (!db_)
     return;
 
-  sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr);
+  sqlite3_exec(db_, "SAVEPOINT save_master_audio", nullptr, nullptr, nullptr);
 
   sqlite3_stmt *gainStatement = nullptr;
   if (sqlite3_prepare_v2(
@@ -1029,7 +1063,7 @@ void FiddleDatabase::saveMasterAudio(const MasterAudioSnapshot &snapshot) {
     }
   }
   sqlite3_finalize(insertStatement);
-  sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr);
+  sqlite3_exec(db_, "RELEASE SAVEPOINT save_master_audio", nullptr, nullptr, nullptr);
 }
 
 MasterAudioSnapshot FiddleDatabase::loadMasterAudio() {

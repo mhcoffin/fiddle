@@ -689,6 +689,20 @@ void StripAudioEngine::capturePluginStateCaches() {
       entry->hosted->refreshStateCache();
 }
 
+void StripAudioEngine::captureVisitedEditorStateCaches() {
+  for (const auto position : {StripInsertPosition::preFader,
+                              StripInsertPosition::postFader}) {
+    for (const auto &entry : rack(position)) {
+      if (entry->hosted->status() != HostedPluginStatus::loaded)
+        continue;
+      if (entry->editor.seen || editorVisible_(*entry->hosted) ||
+          entry->hosted->cachedState().isEmpty()) {
+        entry->hosted->refreshStateCache();
+      }
+    }
+  }
+}
+
 void StripAudioEngine::captureParameterFingerprints() {
   for (const auto position : {StripInsertPosition::preFader,
                               StripInsertPosition::postFader})

@@ -133,6 +133,24 @@ public:
 
   bool isOpen() const { return db_ != nullptr; }
 
+  /// RAII SQLite savepoint that nests cleanly with inner savepoints so bulk
+  /// multi-method writes (like saveAllStripsToDB) commit in one transaction.
+  class ScopedSavepoint {
+  public:
+    ScopedSavepoint(FiddleDatabase &db, const char *name);
+    ~ScopedSavepoint();
+
+    ScopedSavepoint(const ScopedSavepoint &) = delete;
+    ScopedSavepoint &operator=(const ScopedSavepoint &) = delete;
+
+    void commit();
+
+  private:
+    FiddleDatabase &db_;
+    const char *name_ = nullptr;
+    bool active_ = false;
+  };
+
   versioning::SqliteVersionStorage *getVersionStorage() const {
     return versionStorage_.get();
   }

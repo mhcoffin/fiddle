@@ -510,6 +510,17 @@ void MasterAudioEngine::capturePluginStateCaches() {
     entry->hosted->refreshStateCache();
 }
 
+void MasterAudioEngine::captureVisitedEditorStateCaches() {
+  for (const auto &entry : inserts_) {
+    if (entry->hosted->status() != HostedPluginStatus::loaded)
+      continue;
+    if (entry->editor.seen || editorVisible_(*entry->hosted) ||
+        entry->hosted->cachedState().isEmpty()) {
+      entry->hosted->refreshStateCache();
+    }
+  }
+}
+
 void MasterAudioEngine::captureParameterFingerprints() {
   for (const auto &entry : inserts_)
     entry->parameterFingerprint = entry->hosted->parameterFingerprint();

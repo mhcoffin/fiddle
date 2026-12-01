@@ -1,7 +1,9 @@
 #include "ApplicationRestart.h"
+#include "FiddleConfig.h"
 #include "LaunchWindowPlacement.h"
 #include "MainComponent.h"
 #include "MacWindowMenu.h"
+#include <chrono>
 #include <juce_gui_extra/juce_gui_extra.h>
 
 #include <JuceHeader.h>
@@ -113,11 +115,22 @@ public:
   }
 
   void shutdown() override {
+    const auto shutdownStart = std::chrono::steady_clock::now();
 #if JUCE_MAC
     mac_window_menu::uninstall();
     juce::MenuBarModel::setMacMainMenu(nullptr);
 #endif
     mainWindow.reset();
+    const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - shutdownStart)
+                             .count();
+    const juce::String line =
+        "[Shutdown] mainWindow.reset complete (total " + juce::String(totalMs) +
+        "ms)\n";
+    std::cerr << line;
+    FiddleConfig::getAppDataDir()
+        .getChildFile("last-shutdown.log")
+        .appendText(line);
   }
 
   void systemRequestedQuit() override { confirmLibraryDiscard([this] { quit(); }); }

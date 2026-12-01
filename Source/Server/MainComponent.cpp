@@ -1979,6 +1979,7 @@ void MainComponent::pushConfigStatus() {
 void MainComponent::saveAllStripsToDB(bool captureLiveState) {
   if (projectRestoreService_ && projectRestoreService_->isLoading())
     return;
+  FiddleDatabase::ScopedSavepoint savepoint(db_, "save_all_strips");
   db_.saveSetting("project_settings", mixer_.projectSettings().serialize());
   auto strips = mixer_.getAllStrips();
   auto *routingRepository = db_.getLibraryRoutingRepository();
@@ -2030,6 +2031,7 @@ void MainComponent::saveAllStripsToDB(bool captureLiveState) {
     db_.saveSetting("plugin_cache", xml->toString().toStdString());
   }
   saveMasterAudioToDB(captureLiveState);
+  savepoint.commit();
 }
 
 void MainComponent::saveMasterAudioToDB(bool captureLiveState) {
@@ -3208,28 +3210,81 @@ void MainComponent::setRestoreReport(const juce::var &report) {
 }
 
 MainComponent::~MainComponent() {
+  const auto shutdownStart = std::chrono::steady_clock::now();
+  auto shutdownPhase = shutdownStart;
+  const auto shutdownLogFile =
+      FiddleConfig::getAppDataDir().getChildFile("last-shutdown.log");
+  shutdownLogFile.replaceWithText("");
+  const auto logShutdown = [&](const juce::String &label) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto phaseMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             now - shutdownPhase)
+                             .count();
+    const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             now - shutdownStart)
+                             .count();
+    shutdownPhase = now;
+    const juce::String line = "[Shutdown] " + label + " (" +
+                              juce::String(phaseMs) + "ms, total " +
+                              juce::String(totalMs) + "ms)";
+    std::cerr << line << std::endl;
+    shutdownLogFile.appendText(line + "\n");
+  };
+
   stopTimer();
   cancelStartupPluginQueue();
   if (startupBackgroundCancel_)
     startupBackgroundCancel_->store(true, std::memory_order_relaxed);
   startupBackgroundPool_.removeAllJobs(true, 10000);
+  logShutdown("cancel startup queue + background pool");
+
   toolWindows_.clear();
+  logShutdown("toolWindows.clear");
+
   agentControlServer_.reset();
+  logShutdown("agentControlServer.reset");
+
   // Stop incoming transport/MIDI callbacks before destroying the render
   // worker they wake.
   server.reset();
+  logShutdown("MidiTcpServer.reset");
+
   renderAheadForMidi_.store(nullptr, std::memory_order_release);
   deviceManager.removeAudioCallback(this);
   renderAhead_.reset();
+  logShutdown("audioCallback + renderAhead.reset");
+
   mixer_.masterAudio().setOnChanged(nullptr);
   std::cerr << "[MainComponent] Destructor Invoked. Saving to SQLite..."
             << std::endl;
   try {
     const bool restoreInFlight =
         projectRestoreService_ && projectRestoreService_->isLoading();
-    saveAllStripsToDB();
+    if (!restoreInFlight) {
+      // Only call getStateInformation() on plug-ins whose editor was opened
+      // during this session (or whose cached state is empty); untouched
+      // restored plug-ins already hold their exact state in cachedPluginState.
+      int refreshedInstruments = 0;
+      for (auto *strip : mixer_.getAllStrips()) {
+        const auto it = instrumentEditors_.find(strip->id);
+        const bool editorVisited =
+            strip->isEditorVisible() ||
+            (it != instrumentEditors_.end() && it->second.seen);
+        if (editorVisited ||
+            (strip->pluginUid != 0 && strip->cachedPluginState().isEmpty())) {
+          strip->refreshPluginStateCache();
+          ++refreshedInstruments;
+        }
+        strip->audioEngine().captureVisitedEditorStateCaches();
+      }
+      mixer_.masterAudio().captureVisitedEditorStateCaches();
+      logShutdown("capture visited editor states (" +
+                  juce::String(refreshedInstruments) + " instruments)");
+    }
+    saveAllStripsToDB(false);
     if (!restoreInFlight)
       persistActiveVersionIdentity();
+    logShutdown("saveAllStripsToDB");
     std::cerr << "[MainComponent] State saved successfully to SQLite"
               << std::endl;
   } catch (const std::exception &e) {
@@ -3264,6 +3319,8 @@ MainComponent::~MainComponent() {
   }
 
   audioSettings_.reset();
+  jsTestBridge_.reset();
+  logShutdown("window geometry + jsTestBridge.reset (entering member dtors)");
 }
 
 void MainComponent::scanPersistedExpressionMapSources() {
