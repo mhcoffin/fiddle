@@ -4,18 +4,21 @@
 
 namespace fiddle {
 
-void ExpressionMapLibrary::scanDefaultDirectories() {
+void ExpressionMapLibrary::scanDefaultDirectories(
+    const std::atomic<bool> *cancel) {
   auto home = juce::File::getSpecialLocation(juce::File::userHomeDirectory);
 
   // Scan Dorico 5 and 6 DefaultLibraryAdditions
   for (int ver = 5; ver <= 6; ++ver) {
+    if (cancel && cancel->load(std::memory_order_relaxed))
+      return;
     auto dir =
         home.getChildFile("Library/Application Support/Steinberg/Dorico " +
                           juce::String(ver) + "/DefaultLibraryAdditions");
     if (dir.isDirectory()) {
       std::cerr << "[ExpressionMapLibrary] Scanning: " << dir.getFullPathName()
                 << std::endl;
-      scanDirectory(dir);
+      scanDirectory(dir, cancel);
     }
   }
 
@@ -23,14 +26,19 @@ void ExpressionMapLibrary::scanDefaultDirectories() {
             << " expression maps indexed" << std::endl;
 }
 
-void ExpressionMapLibrary::scanDirectory(const juce::File &dir) {
+void ExpressionMapLibrary::scanDirectory(const juce::File &dir,
+                                         const std::atomic<bool> *cancel) {
   if (!dir.isDirectory())
     return;
+  if (cancel && cancel->load(std::memory_order_relaxed))
+    return;
 
-  auto files = dir.findChildFiles(juce::File::findFiles, true, "*.doricolib");
-
-  for (auto &file : files)
-    addFile(file);
+  for (const auto &entry : juce::RangedDirectoryIterator(
+           dir, true, "*.doricolib", juce::File::findFiles)) {
+    if (cancel && cancel->load(std::memory_order_relaxed))
+      return;
+    addFile(entry.getFile());
+  }
 }
 
 void ExpressionMapLibrary::addFile(const juce::File &file) {

@@ -1,6 +1,7 @@
 #include "HostTransport.h"
 #include "FiddleDatabase.h"
 #include "ExpressionMapCommandService.h"
+#include "DoricoInstrumentBrowser.h"
 #include "ExpressionMapLibrary.h"
 #include "ChairLayerActions.h"
 #include "LayerLibrarySetupAction.h"
@@ -5708,6 +5709,105 @@ void testStemPrintRouting(int workers) {
   REQUIRE(std::abs(live[480] - 0.025f) < 0.00001f);
 }
 
+void testDoricoInstrumentBrowserCacheRoundTrip() {
+  const auto tempDir = juce::File::createTempFile("fiddle_instr_cache_test");
+  tempDir.deleteFile();
+  REQUIRE(tempDir.createDirectory().wasOk());
+  struct Cleanup {
+    juce::File dir;
+    ~Cleanup() { dir.deleteRecursively(); }
+  } cleanup{tempDir};
+
+  REQUIRE(tempDir.getChildFile("instruments.xml").replaceWithText(R"(<?xml version="1.0" encoding="utf-8"?>
+<kScoreLibrary>
+  <instruments>
+    <entities>
+      <InstrumentEntityDefinition>
+        <name>Violin</name>
+        <entityID>instrument.strings.violin</entityID>
+        <musicXMLSoundID>strings.violin</musicXMLSoundID>
+      </InstrumentEntityDefinition>
+      <InstrumentEntityDefinition>
+        <name>Drum Set</name>
+        <entityID>instrument.drum.kit</entityID>
+        <musicXMLSoundID>drum.group</musicXMLSoundID>
+        <parentEntityID>instrument.drum.base</parentEntityID>
+        <percussionKitDefinitionID>kit-definition.test.kit</percussionKitDefinitionID>
+      </InstrumentEntityDefinition>
+    </entities>
+  </instruments>
+</kScoreLibrary>)"));
+
+  REQUIRE(tempDir.getChildFile("instrumentScoreOrders.xml").replaceWithText(R"(<?xml version="1.0" encoding="utf-8"?>
+<kScoreLibrary>
+  <instrumentScoreOrders>
+    <entities>
+      <InstrumentScoreOrderEntityDefinition>
+        <name>Orchestral</name>
+        <data>
+          <instrumentIDs>instrument.strings.violin, instrument.drum.kit, instrument.extra.only</instrumentIDs>
+        </data>
+      </InstrumentScoreOrderEntityDefinition>
+    </entities>
+  </instrumentScoreOrders>
+</kScoreLibrary>)"));
+
+  REQUIRE(tempDir.getChildFile("kitDefinitions.xml").replaceWithText(R"(<?xml version="1.0" encoding="utf-8"?>
+<kScoreLibrary>
+  <kitDefinitions>
+    <entities>
+      <PercussionKitDefinitionDefinition>
+        <entityID>kit-definition.test.kit</entityID>
+        <kitDefinition>
+          <percussionKitComponents>
+            <percussionKitComponent>
+              <instrumentEntityID>instrument.drum.snare</instrumentEntityID>
+              <instrumentOrder>1</instrumentOrder>
+            </percussionKitComponent>
+            <percussionKitComponent>
+              <instrumentEntityID>instrument.drum.kick</instrumentEntityID>
+              <instrumentOrder>2</instrumentOrder>
+            </percussionKitComponent>
+          </percussionKitComponents>
+        </kitDefinition>
+      </PercussionKitDefinitionDefinition>
+    </entities>
+  </kitDefinitions>
+</kScoreLibrary>)"));
+
+  fiddle::DoricoInstrumentBrowser parsed;
+  REQUIRE(parsed.loadFromDirectory(tempDir));
+  REQUIRE(parsed.isLoaded());
+  REQUIRE(parsed.getInstruments().size() == 2);
+  REQUIRE(parsed.getInstruments()[1].kitInstruments.size() == 2);
+  REQUIRE(parsed.getScoreOrder().size() == 3);
+  REQUIRE(parsed.getInstrumentsAsVar().isArray());
+  REQUIRE(parsed.getInstrumentsAsVar().getArray()->size() == 2);
+
+  const std::string fp = "fp-v1";
+  const std::string exported = parsed.exportCacheJson(fp);
+  REQUIRE(!exported.empty());
+
+  fiddle::DoricoInstrumentBrowser cached;
+  REQUIRE(!cached.isLoaded());
+  REQUIRE(!cached.loadFromCache("wrong-fp", exported));
+  REQUIRE(!cached.isLoaded());
+  REQUIRE(cached.loadFromCache(fp, exported));
+  REQUIRE(cached.isLoaded());
+  REQUIRE(cached.getInstruments().size() == 2);
+  REQUIRE(cached.getInstruments()[0].entityID == "instrument.strings.violin");
+  REQUIRE(cached.getInstruments()[0].isDefault);
+  REQUIRE(cached.getInstruments()[1].entityID == "instrument.drum.kit");
+  REQUIRE(!cached.getInstruments()[1].isDefault);
+  REQUIRE(cached.getInstruments()[1].kitDefinitionID ==
+          "kit-definition.test.kit");
+  REQUIRE(cached.getInstruments()[1].kitInstruments ==
+          parsed.getInstruments()[1].kitInstruments);
+  REQUIRE(cached.getScoreOrder() == parsed.getScoreOrder());
+  REQUIRE(cached.getInstrumentsAsVar().isArray());
+  REQUIRE(cached.getInstrumentsAsVar().getArray()->size() == 2);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -5804,5 +5904,6 @@ int main(int argc, char **argv) {
   run("variable block lengths preserve MIDI note deadlines", testVariableBlockMidiTiming);
   run("undo disposal retains in-flight graphs without re-preparing", testUndoRetainsInFlightGraph);
   run("concurrent MIDI, expression-map edits and inspector snapshots", testConcurrentMidiInspectorChanges);
+  run("Dorico instrument browser cache round-trip and fingerprint validation", testDoricoInstrumentBrowserCacheRoundTrip);
   return failed == 0 ? 0 : 1;
 }

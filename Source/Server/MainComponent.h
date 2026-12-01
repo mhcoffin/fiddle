@@ -35,6 +35,8 @@
 #include "UndoActions.h"
 #include "WebViewBridge.h"
 #include "midi_event.pb.h"
+#include <chrono>
+#include <future>
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_gui_extra/juce_gui_extra.h>
 #include <optional>
@@ -298,8 +300,9 @@ private:
   juce::String branchNameOf(const versioning::BranchId &branchId) const;
   bool projectRestoreReady_ = false;
 
-  /// Debug window (created eagerly, visibility toggled from View menu)
+  /// Debug window (lazy instantiated on first show or if saved visible)
   std::unique_ptr<DebugWindow> debugWindow_;
+  void ensureDebugWindow();
   std::map<juce::String, std::unique_ptr<ToolWindow>> toolWindows_;
   void refreshToolWindow(const juce::String &id);
   juce::String printErrorOverride_; // retain notifications while the pane is hidden
@@ -320,14 +323,15 @@ private:
   bool stateRebuildNeedsLiveCapture_ = false;
 
   /// Initialization splash screen state
+  std::chrono::steady_clock::time_point startupStartTime_{
+      std::chrono::steady_clock::now()};
+  std::chrono::steady_clock::time_point startupPhaseTime_{startupStartTime_};
+  void logStartupPhase(const juce::String &label);
   bool initComplete_ = false;
   bool migratedToDag_ = false;
   juce::StringArray initMessages_;
   void addInitMessage(const juce::String &msg);
   void initializeApp();
-  void initExpressionMaps();
-  void initInstrumentBrowser();
-  void initPlaceholder();
   void initLuaPlugins();
   void initExpressionMapLibrary();
   void initMidiServer();
@@ -337,6 +341,25 @@ private:
   void initPluginsAndStrips();
   void initAgentControl();
   void timerCallback() override;
+
+  struct InstrumentBrowserLoadResult;
+  struct BridgeLoadResult;
+  void startBackgroundInstrumentBrowserLoad(std::string cachedJson);
+  void applyInstrumentBrowserResult();
+  void ensureInstrumentBrowserLoaded();
+  void startBackgroundExpressionMapScan();
+  void ensureExpressionMapIndexLoaded();
+  void startBackgroundBridgeLoad();
+  void applyBridgeLoadResult();
+  void ensureBridgeDataLoaded();
+  bool instrumentBrowserLoaded_ = false;
+  bool expressionMapIndexLoaded_ = false;
+  bool bridgeBuiltInsLoaded_ = false;
+  bool bridgeArchiveLoaded_ = false;
+  std::shared_future<std::shared_ptr<InstrumentBrowserLoadResult>>
+      instrumentBrowserFuture_;
+  std::shared_future<void> expressionMapScanFuture_;
+  std::shared_future<std::shared_ptr<BridgeLoadResult>> bridgeLoadFuture_;
 
   void setupJsHandlers();
   /// Load the bridge revisions installed in Dorico's library, so a project's
@@ -648,6 +671,12 @@ private:
   DebugUiFeed debugUiFeed_;
   double lastDebugUiPushMs_ = 0;
   void pushDebugUiBatch();
+
+  // Declared last so background startup jobs are cancelled and joined before
+  // any members they touch are destroyed.
+  std::shared_ptr<std::atomic<bool>> startupBackgroundCancel_{
+      std::make_shared<std::atomic<bool>>(false)};
+  juce::ThreadPool startupBackgroundPool_{3};
 
   /// Post a callback to the message thread, guarded against destruction.
   /// If this MainComponent is destroyed before the callback fires, it is

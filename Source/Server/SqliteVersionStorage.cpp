@@ -1,6 +1,8 @@
 #include "SqliteVersionStorage.h"
 #include <cstring>
 #include <iostream>
+#include <string_view>
+#include <unordered_set>
 
 namespace fiddle::versioning {
 
@@ -776,15 +778,92 @@ SqliteVersionStorage::garbageCollectUnreferencedObjects(bool compact) {
   result.fiddleStatesRemoved = sqlite3_changes(db_);
 
   // strip_hashes is a comma-separated list of fixed-width hexadecimal hashes.
-  // Delimiter wrapping prevents one hash from matching a substring of another.
-  if (!execute("DELETE FROM strip_blobs WHERE NOT EXISTS ("
-               "SELECT 1 FROM fiddle_states WHERE "
-               "instr(',' || strip_hashes || ',', "
-               "',' || strip_blobs.hash || ',') > 0)")) {
-    sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
-    return result;
+  // Collect referenced hashes in memory rather than scanning every state row
+  // per strip blob via SQLite instr().
+  std::unordered_set<std::string> referencedStripHashes;
+  {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT strip_hashes FROM fiddle_states", -1,
+                           &stmt, nullptr) != SQLITE_OK) {
+      result.error = sqlite3_errmsg(db_);
+      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+      return result;
+    }
+    int stepStatus = SQLITE_OK;
+    while ((stepStatus = sqlite3_step(stmt)) == SQLITE_ROW) {
+      const char *raw = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
+      const int len = sqlite3_column_bytes(stmt, 0);
+      if (!raw || len <= 0)
+        continue;
+      std::string_view view(raw, static_cast<size_t>(len));
+      size_t start = 0;
+      while (start < view.size()) {
+        const size_t comma = view.find(',', start);
+        const size_t end = (comma == std::string_view::npos) ? view.size() : comma;
+        if (end > start)
+          referencedStripHashes.emplace(view.substr(start, end - start));
+        if (comma == std::string_view::npos)
+          break;
+        start = comma + 1;
+      }
+    }
+    sqlite3_finalize(stmt);
+    if (stepStatus != SQLITE_DONE) {
+      result.error = sqlite3_errmsg(db_);
+      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+      return result;
+    }
   }
-  result.stripBlobsRemoved = sqlite3_changes(db_);
+
+  std::vector<std::string> unreferencedStripHashes;
+  {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT hash FROM strip_blobs", -1, &stmt,
+                           nullptr) != SQLITE_OK) {
+      result.error = sqlite3_errmsg(db_);
+      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+      return result;
+    }
+    int stepStatus = SQLITE_OK;
+    while ((stepStatus = sqlite3_step(stmt)) == SQLITE_ROW) {
+      const char *raw = reinterpret_cast<const char *>(sqlite3_column_text(stmt, 0));
+      const int len = sqlite3_column_bytes(stmt, 0);
+      std::string hash = (raw && len > 0) ? std::string(raw, static_cast<size_t>(len))
+                                          : std::string{};
+      if (referencedStripHashes.find(hash) == referencedStripHashes.end())
+        unreferencedStripHashes.push_back(std::move(hash));
+    }
+    sqlite3_finalize(stmt);
+    if (stepStatus != SQLITE_DONE) {
+      result.error = sqlite3_errmsg(db_);
+      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+      return result;
+    }
+  }
+
+  if (!unreferencedStripHashes.empty()) {
+    sqlite3_stmt *delStmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "DELETE FROM strip_blobs WHERE hash = ?", -1,
+                           &delStmt, nullptr) != SQLITE_OK) {
+      result.error = sqlite3_errmsg(db_);
+      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+      return result;
+    }
+    for (const auto &hash : unreferencedStripHashes) {
+      sqlite3_reset(delStmt);
+      sqlite3_clear_bindings(delStmt);
+      sqlite3_bind_text(delStmt, 1, hash.c_str(), static_cast<int>(hash.size()),
+                        SQLITE_TRANSIENT);
+      if (sqlite3_step(delStmt) != SQLITE_DONE) {
+        result.error = sqlite3_errmsg(db_);
+        sqlite3_finalize(delStmt);
+        sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        return result;
+      }
+      result.stripBlobsRemoved += sqlite3_changes(db_);
+    }
+    sqlite3_finalize(delStmt);
+  }
 
   if (!execute("COMMIT")) {
     sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);

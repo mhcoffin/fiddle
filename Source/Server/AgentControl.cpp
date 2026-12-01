@@ -617,6 +617,7 @@ MainComponent::createAgentGuidedLibrary(const juce::var &params) {
           "Patch character must be solo, section, ensemble, overlay, or empty");
 
     if (!patch.instrumentEntityId.empty()) {
+      ensureInstrumentBrowserLoaded();
       const bool found = std::any_of(
           instrumentBrowser_.getInstruments().begin(),
           instrumentBrowser_.getInstruments().end(),
@@ -936,6 +937,7 @@ MainComponent::agentOpenGuidedLibrary(const juce::var &params) {
 
 AgentControlServer::Response
 MainComponent::agentSearchDoricoInstruments(const juce::var &params) {
+  ensureInstrumentBrowserLoaded();
   const auto &instruments = instrumentBrowser_.getInstruments();
   if (instruments.empty())
     return Response::failure("Dorico's instrument list is unavailable. Is Dorico installed?");
@@ -1245,6 +1247,7 @@ AgentControlServer::Response MainComponent::agentFindPatches(const juce::var &pa
   const bool byPlugin = params.isObject() && (params["pluginUid"].isInt() || params["pluginUid"].isInt64());
   const int pluginUid = byPlugin ? static_cast<int>(params["pluginUid"]) : 0;
   const int limit = limitParam(params, "limit", 50, 500);
+  ensureInstrumentBrowserLoaded();
   std::map<juce::String, const BrowsableInstrument *> instruments;
   for (const auto &instrument : instrumentBrowser_.getInstruments())
     instruments[instrument.entityID] = &instrument;
@@ -1360,6 +1363,7 @@ AgentControlServer::Response MainComponent::agentSaveLibrary(const juce::var &pa
   MapFiles files;
   agent::LibraryEditChecks checks;
   checks.instrumentExists = [this](const std::string &id) {
+    ensureInstrumentBrowserLoaded();
     const auto &instruments = instrumentBrowser_.getInstruments();
     return std::any_of(instruments.begin(), instruments.end(),
                        [&](const auto &instrument) { return instrument.entityID.toStdString() == id; });
@@ -1464,6 +1468,7 @@ AgentControlServer::Response MainComponent::agentDeleteLibrary(const juce::var &
 // on name, instrument, family and kit), withoutLayers. A filtered answer lists
 // only the returned chairs' kits; the template status covers every chair.
 juce::var MainComponent::agentChairsSnapshot(const juce::var &filter) {
+  ensureInstrumentBrowserLoaded();
   auto *repository = db_.getLibraryRoutingRepository();
   std::map<juce::String, const BrowsableInstrument *> instruments;
   for (const auto &instrument : instrumentBrowser_.getInstruments())
@@ -1561,6 +1566,7 @@ AgentControlServer::Response MainComponent::agentCreateChairs(const juce::var &p
   const auto *entries = params["chairs"].getArray();
   if (!entries || entries->isEmpty() || entries->size() > 128)
     return Response::failure("chairs must contain between 1 and 128 entries");
+  ensureInstrumentBrowserLoaded();
   std::map<juce::String, const BrowsableInstrument *> instruments;
   for (const auto &instrument : instrumentBrowser_.getInstruments())
     instruments[instrument.entityID] = &instrument;
@@ -1690,6 +1696,7 @@ AgentControlServer::Response MainComponent::agentCreateKit(const juce::var &para
   const auto kitName = text(params, "name");
   if (kitName.isEmpty())
     return Response::failure("A kit needs a name");
+  ensureInstrumentBrowserLoaded();
   std::map<juce::String, const BrowsableInstrument *> instruments;
   for (const auto &instrument : instrumentBrowser_.getInstruments())
     instruments[instrument.entityID] = &instrument;
@@ -1972,6 +1979,7 @@ juce::var bridgeSectionsJson(const juce::var &status) {
 } // namespace
 
 AgentControlServer::Response MainComponent::agentGetBridgeMaps(const juce::var &) {
+  ensureBridgeDataLoaded();
   if (!bridgeMapCommands_)
     return Response::failure("Bridge maps are not available");
   const auto status = bridgeMapCommands_->status();
@@ -2006,6 +2014,7 @@ AgentControlServer::Response MainComponent::agentGetBridgeMaps(const juce::var &
 }
 
 AgentControlServer::Response MainComponent::agentUpdateBridgeMaps(const juce::var &params) {
+  ensureBridgeDataLoaded();
   if (const auto blocker = agentSetupBlocker(false); blocker.isNotEmpty())
     return Response::failure(blocker);
   if (!bridgeMapCommands_)

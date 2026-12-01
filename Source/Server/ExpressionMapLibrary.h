@@ -2,6 +2,7 @@
 
 #include "ExpressionMapData.h"
 #include "ExpressionMapParser.h"
+#include <atomic>
 #include <juce_core/juce_core.h>
 #include <map>
 #include <memory>
@@ -28,10 +29,11 @@ public:
   ExpressionMapLibrary() = default;
 
   /// Scan default Dorico directories for expression maps.
-  void scanDefaultDirectories();
+  void scanDefaultDirectories(const std::atomic<bool> *cancel = nullptr);
 
   /// Scan a specific directory (recursive) for .doricolib files.
-  void scanDirectory(const juce::File &dir);
+  void scanDirectory(const juce::File &dir,
+                     const std::atomic<bool> *cancel = nullptr);
 
   /// Add a single .doricolib file to the index.
   void addFile(const juce::File &file);

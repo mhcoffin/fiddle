@@ -134,11 +134,17 @@ bool DoricoInstrumentBrowser::loadFromDorico() {
   juce::File instrXml = findInstrumentsXml();
   if (!instrXml.existsAsFile())
     return false;
+  return loadFromDirectory(instrXml.getParentDirectory());
+}
+
+bool DoricoInstrumentBrowser::loadFromDirectory(const juce::File &dir) {
+  juce::File instrXml = dir.getChildFile("instruments.xml");
+  if (!instrXml.existsAsFile())
+    return false;
   bool ok = parseInstrumentsXml(instrXml);
 
   // Also parse score orders from the same directory
-  juce::File scoreOrderXml =
-      instrXml.getParentDirectory().getChildFile("instrumentScoreOrders.xml");
+  juce::File scoreOrderXml = dir.getChildFile("instrumentScoreOrders.xml");
   if (scoreOrderXml.existsAsFile()) {
     parseScoreOrders(scoreOrderXml);
   } else {
@@ -146,11 +152,104 @@ bool DoricoInstrumentBrowser::loadFromDorico() {
               << std::endl;
   }
 
-  parseKitDefinitions(instrXml.getParentDirectory().getChildFile("kitDefinitions.xml"));
+  parseKitDefinitions(dir.getChildFile("kitDefinitions.xml"));
 
   if (ok)
     buildJsonCache();
   return ok;
+}
+
+std::string DoricoInstrumentBrowser::computeSourceFingerprint() const {
+  static constexpr int kParserVersion = 1;
+  const juce::File instrXml = findInstrumentsXml();
+  if (!instrXml.existsAsFile())
+    return {};
+  const auto describe = [](const juce::File &file) {
+    if (!file.existsAsFile())
+      return std::string("missing");
+    return file.getFullPathName().toStdString() + "|" +
+           std::to_string(file.getLastModificationTime().toMilliseconds()) +
+           "|" + std::to_string(file.getSize());
+  };
+  const auto parent = instrXml.getParentDirectory();
+  return "v" + std::to_string(kParserVersion) + ";" + describe(instrXml) + ";" +
+         describe(parent.getChildFile("instrumentScoreOrders.xml")) + ";" +
+         describe(parent.getChildFile("kitDefinitions.xml"));
+}
+
+std::string DoricoInstrumentBrowser::exportCacheJson(
+    const std::string &fingerprint) const {
+  if (fingerprint.empty() || instruments_.empty() || !cachedVar_.isArray())
+    return {};
+  auto *root = new juce::DynamicObject();
+  root->setProperty("schema", 1);
+  root->setProperty("fingerprint", juce::String(fingerprint));
+  root->setProperty("instruments", cachedVar_);
+  auto *orderObj = new juce::DynamicObject();
+  for (const auto &[entityID, position] : scoreOrder_)
+    orderObj->setProperty(juce::Identifier(entityID), position);
+  root->setProperty("scoreOrder", juce::var(orderObj));
+  return juce::JSON::toString(juce::var(root), true).toStdString();
+}
+
+bool DoricoInstrumentBrowser::loadFromCache(
+    const std::string &expectedFingerprint, const std::string &cachedJson) {
+  if (expectedFingerprint.empty() || cachedJson.empty())
+    return false;
+  const juce::var parsed = juce::JSON::parse(juce::String::fromUTF8(
+      cachedJson.data(), static_cast<int>(cachedJson.size())));
+  auto *root = parsed.getDynamicObject();
+  if (!root)
+    return false;
+  if (static_cast<int>(root->getProperty("schema")) != 1)
+    return false;
+  if (root->getProperty("fingerprint").toString().toStdString() !=
+      expectedFingerprint)
+    return false;
+  const juce::var instrumentsVar = root->getProperty("instruments");
+  auto *arr = instrumentsVar.getArray();
+  if (!arr || arr->isEmpty())
+    return false;
+
+  std::vector<BrowsableInstrument> loaded;
+  loaded.reserve(static_cast<size_t>(arr->size()));
+  std::unordered_map<juce::String, int> loadedOrder;
+  if (auto *orderObj = root->getProperty("scoreOrder").getDynamicObject()) {
+    const auto &props = orderObj->getProperties();
+    loadedOrder.reserve(static_cast<size_t>(props.size()));
+    for (int i = 0; i < props.size(); ++i)
+      loadedOrder[props.getName(i).toString()] =
+          static_cast<int>(props.getValueAt(i));
+  }
+  for (const auto &entry : *arr) {
+    auto *obj = entry.getDynamicObject();
+    if (!obj)
+      continue;
+    BrowsableInstrument instr;
+    instr.name = obj->getProperty("name").toString();
+    instr.entityID = obj->getProperty("entityID").toString();
+    instr.musicXMLSoundID = obj->getProperty("musicXMLSoundID").toString();
+    instr.family = obj->getProperty("family").toString();
+    instr.isDefault = static_cast<bool>(obj->getProperty("isDefault"));
+    instr.kitDefinitionID = obj->getProperty("kitDefinitionID").toString();
+    if (auto *kits = obj->getProperty("kitInstruments").getArray()) {
+      instr.kitInstruments.reserve(static_cast<size_t>(kits->size()));
+      for (const auto &k : *kits)
+        instr.kitInstruments.push_back(k.toString());
+    }
+    if (instr.name.isNotEmpty() && instr.entityID.isNotEmpty())
+      loaded.push_back(std::move(instr));
+  }
+  if (loaded.empty())
+    return false;
+
+  instruments_ = std::move(loaded);
+  scoreOrder_ = std::move(loadedOrder);
+  cachedVar_ = instrumentsVar;
+  cachedJson_ = juce::JSON::toString(cachedVar_, true);
+  std::cerr << "[InstrumentBrowser] Loaded " << instruments_.size()
+            << " instruments from cache" << std::endl;
+  return true;
 }
 
 const std::vector<BrowsableInstrument> &
@@ -170,6 +269,8 @@ void DoricoInstrumentBrowser::buildJsonCache() {
     obj->setProperty("family", instr.family);
     obj->setProperty("xmlIndex", idx++);
     obj->setProperty("isDefault", instr.isDefault);
+    if (instr.kitDefinitionID.isNotEmpty())
+      obj->setProperty("kitDefinitionID", instr.kitDefinitionID);
     if (!instr.kitInstruments.empty()) {
       juce::Array<juce::var> kitInstruments;
       for (const auto &id : instr.kitInstruments) kitInstruments.add(id);
@@ -187,7 +288,8 @@ void DoricoInstrumentBrowser::buildJsonCache() {
     arr.add(juce::var(obj));
   }
 
-  cachedJson_ = juce::JSON::toString(juce::var(arr), true);
+  cachedVar_ = juce::var(arr);
+  cachedJson_ = juce::JSON::toString(cachedVar_, true);
 }
 
 std::vector<juce::String> DoricoInstrumentBrowser::getFamilies() const {

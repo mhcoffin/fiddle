@@ -1450,6 +1450,7 @@ target_sources(MixerIntegrationTest PRIVATE
     Source/Server/VersionStore.cpp
     Source/Server/StateManager.cpp
     Source/Server/StateBlobDeserializer.cpp
+    Source/Server/DoricoInstrumentBrowser.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/midi_event.pb.cc"
 )
 target_include_directories(MixerIntegrationTest PRIVATE

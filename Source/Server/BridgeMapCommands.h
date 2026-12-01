@@ -76,6 +76,11 @@ public:
         builtIns_[info.key] = doc;
     }
   }
+  void setBuiltIns(
+      std::map<juce::String, std::shared_ptr<const BridgeMapDocument>> builtIns) {
+    builtIns_ = std::move(builtIns);
+  }
+  bool hasBuiltIns() const { return !builtIns_.empty(); }
   // Pin each listed section (all sections when empty) to its built-in map,
   // and move every channel that used the old pin. When a newly added built-in
   // section is not yet pinned in this project, pins it and routes any matching

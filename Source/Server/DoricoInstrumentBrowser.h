@@ -44,9 +44,28 @@ public:
   /**
    * Parse from the auto-detected Dorico installation.
    * Convenience method that calls findInstrumentsXml() then
-   * parseInstrumentsXml().
+   * loadFromDirectory().
    */
   bool loadFromDorico();
+
+  /// Parse instruments.xml, instrumentScoreOrders.xml, and kitDefinitions.xml
+  /// from `dir` and build the cached JSON/var representation.
+  bool loadFromDirectory(const juce::File &dir);
+
+  /// Returns a fingerprint string describing the detected Dorico instrument
+  /// XML files (path, modification time, and size), or empty if none found.
+  std::string computeSourceFingerprint() const;
+
+  /// Serialize parsed instruments + score order + source fingerprint as a
+  /// compact JSON cache entry suitable for persistence in SQLite settings.
+  std::string exportCacheJson(const std::string &fingerprint) const;
+
+  /// Restore parsed instruments + score order from a previously exported cache
+  /// entry if its schema and fingerprint match `expectedFingerprint`.
+  bool loadFromCache(const std::string &expectedFingerprint,
+                     const std::string &cachedJson);
+
+  bool isLoaded() const { return !instruments_.empty(); }
 
   /**
    * Parse the score order XML file (instrumentScoreOrders.xml).
@@ -80,6 +99,12 @@ public:
   juce::String getInstrumentsAsJson() const { return cachedJson_; }
 
   /**
+   * Get the full instrument list as a pre-built juce::var array (avoids
+   * re-parsing cachedJson_ when broadcasting via broadcastMessage).
+   */
+  const juce::var &getInstrumentsAsVar() const { return cachedVar_; }
+
+  /**
    * Get the unique set of instrument families found.
    */
   std::vector<juce::String> getFamilies() const;
@@ -88,7 +113,8 @@ private:
   void buildJsonCache();
   std::vector<BrowsableInstrument> instruments_;
   std::unordered_map<juce::String, int> scoreOrder_; // entityID → orchestral position
-  juce::String cachedJson_; // Built once after parsing
+  juce::var cachedVar_;    // Built once after parsing/cache load
+  juce::String cachedJson_; // Built once after parsing/cache load
 };
 
 } // namespace fiddle

@@ -374,12 +374,22 @@ void MainComponent::migrateLibraryMaps() {
   auto *repository = db_.getLibraryRoutingRepository();
   if (!repository)
     return;
+  const bool findPercussionSources = db_.loadSetting("library_maps_percussion_sources_found") != "1";
+  const auto missingRefs = repository->missingMapReferences();
+  if (missingRefs.empty() && !findPercussionSources)
+    return;
+  // Only scan Dorico + persisted expression map folders synchronously when a
+  // legacy database actually has missing references to migrate.
+  bool anyMissingExpression = false;
+  for (const auto &ref : missingRefs)
+    anyMissingExpression = anyMissingExpression || ref.kind == LibraryMapKind::expression;
+  if (anyMissingExpression)
+    ensureExpressionMapIndexLoaded();
   std::vector<juce::File> catalogFiles;
   std::set<std::string> seenFiles;
   for (const auto &entry : xmapLibrary_.getEntries())
     if (seenFiles.insert(entry.sourceFile.getFullPathName().toStdString()).second)
       catalogFiles.push_back(entry.sourceFile);
-  const bool findPercussionSources = db_.loadSetting("library_maps_percussion_sources_found") != "1";
   const auto report = fiddle::migrateLibraryMaps(
       *repository, catalogFiles, doricoMapSources(),
       [this](const std::string &entityId) { return db_.findSavedExpressionMapSource(entityId); },

@@ -376,6 +376,47 @@ void testGarbageCollectionRetainsEverythingReferencedByVersions() {
     CHECK(storage.hasStripBlob(retainedStripHash));
     CHECK(!storage.hasFiddleState(orphanStateHash));
     CHECK(!storage.hasStripBlob(orphanStripHash));
+
+    // Verify multi-hash comma-separated strip_hashes and compact=false GC.
+    fiddle::versioning::StripBlob secondRetained;
+    secondRetained.libraryId = "retained-library-2";
+    secondRetained.library = "Retained 2";
+    secondRetained.inputPort = 0;
+    secondRetained.inputChannel = 3;
+    secondRetained.pluginState = {7, 8, 9};
+    const auto secondRetainedHash = secondRetained.computeHash();
+    storage.putStripBlob(secondRetainedHash, secondRetained);
+
+    fiddle::versioning::StripBlob secondOrphan;
+    secondOrphan.libraryId = "orphan-library-2";
+    secondOrphan.library = "Orphan 2";
+    secondOrphan.inputPort = 0;
+    secondOrphan.inputChannel = 4;
+    secondOrphan.pluginState = {10, 11, 12};
+    const auto secondOrphanHash = secondOrphan.computeHash();
+    storage.putStripBlob(secondOrphanHash, secondOrphan);
+
+    fiddle::versioning::FiddleState multiState;
+    multiState.stripHashes = {retainedStripHash, secondRetainedHash};
+    const auto multiStateHash = multiState.computeHash();
+    storage.putFiddleState(multiStateHash, multiState);
+
+    fiddle::versioning::Version version2;
+    version2.id = "version-2";
+    version2.stateHash = multiStateHash;
+    version2.branchId = "branch-1";
+    version2.parentId = version.id;
+    storage.putVersion(version2.id, version2);
+    storage.updateBranchHead(version.branchId, version2.id);
+
+    const auto noCompactResult = storage.garbageCollectUnreferencedObjects(false);
+    CHECK(noCompactResult.succeeded());
+    CHECK(noCompactResult.fiddleStatesRemoved == 0);
+    CHECK(noCompactResult.stripBlobsRemoved == 1);
+    CHECK(!noCompactResult.compacted);
+    CHECK(storage.hasStripBlob(retainedStripHash));
+    CHECK(storage.hasStripBlob(secondRetainedHash));
+    CHECK(!storage.hasStripBlob(secondOrphanHash));
   }
 
   CHECK(sqlite3_close(database) == SQLITE_OK);

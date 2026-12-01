@@ -55,6 +55,114 @@ constexpr const char *kReturnWindowsAfterRestartSetting =
 
 } // namespace
 
+struct MainComponent::InstrumentBrowserLoadResult {
+  DoricoInstrumentBrowser browser;
+  bool loaded = false;
+  bool fromCache = false;
+  std::string cacheToPersist;
+  int64_t elapsedMs = 0;
+  bool cancelled = false;
+};
+
+namespace {
+constexpr const char *kDoricoInstrumentsCacheKey =
+    "dorico_instruments_cache_v1";
+} // namespace
+
+void MainComponent::logStartupPhase(const juce::String &label) {
+  const auto now = std::chrono::steady_clock::now();
+  const auto phaseMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           now - startupPhaseTime_)
+                           .count();
+  const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           now - startupStartTime_)
+                           .count();
+  startupPhaseTime_ = now;
+  std::cerr << "[Startup] " << label << " (" << phaseMs << "ms, total "
+            << totalMs << "ms)" << std::endl;
+}
+
+void MainComponent::ensureDebugWindow() {
+  if (debugWindow_)
+    return;
+
+  juce::String root = juce::WebBrowserComponent::getResourceProviderRoot();
+
+  DebugWindowCallbacks cbs;
+  cbs.onSignalReady = [this]() {
+    // Push cached state to the debug window so Timeline starts with data.
+    double bpm = currentBpm_.load(std::memory_order_relaxed);
+    if (bpm > 0.0) {
+      juce::DynamicObject::Ptr tempoObj = new juce::DynamicObject();
+      tempoObj->setProperty("bpm", bpm);
+      tempoObj->setProperty("samplePosition", (juce::int64)0);
+      tempoObj->setProperty("timeSigNumerator", 4);
+      tempoObj->setProperty("timeSigDenominator", 4);
+      broadcastMessage("setTempo", juce::var(tempoObj.get()));
+    }
+    // Push instrument map
+    juce::String mapJson = masterList_.getChannelMapAsJson();
+    broadcastMessage("setInstrumentMap", juce::JSON::fromString(mapJson));
+  };
+  cbs.onScanPlugins = [this]() {
+    if (pluginScanner_.isScanning())
+      return;
+    pushLogMessage("<b>[Plugins]</b> Scanning for VST3 plugins "
+                   "(incremental)...");
+    pluginScanner_.scanIncrementalAsync(db_, [this]() {
+      int count = pluginScanner_.getPluginCount();
+      pushLogMessage("<b>[Plugins]</b> Scan complete: " +
+                     juce::String(count) + " plugins found");
+      juce::String json = pluginScanner_.getPluginListAsJson();
+      broadcastMessage("setPluginList", juce::JSON::fromString(json));
+    });
+  };
+  cbs.onRescanPlugins = [this]() {
+    if (pluginScanner_.isScanning())
+      return;
+    pushLogMessage("<b>[Plugins]</b> Full rescan of VST3 plugins...");
+    pluginScanner_.rescanAsync(db_, [this]() {
+      int count = pluginScanner_.getPluginCount();
+      pushLogMessage("<b>[Plugins]</b> Rescan complete: " +
+                     juce::String(count) + " plugins found");
+      juce::String json = pluginScanner_.getPluginListAsJson();
+      broadcastMessage("setPluginList", juce::JSON::fromString(json));
+    });
+  };
+  cbs.onRequestPluginsState = [this]() {
+    safeCallAsync([this]() {
+      if (pluginScanner_.getPluginCount() > 0) {
+        juce::String json = pluginScanner_.getPluginListAsJson();
+        juce::String call =
+            "setPluginList('" + WebViewBridge::escapeForJS(json) + "')";
+        pushToDebugWindow(call);
+      }
+    });
+  };
+
+  cbs.onForwardMessage = [this](const juce::String &type,
+                                const juce::var &payload) {
+    safeCallAsync(
+        [this, type, payload]() { jsRouter_.handleMessage(type, payload); });
+  };
+
+  debugWindow_ = std::make_unique<DebugWindow>(
+      [this](const juce::String &url) {
+        return webViewBridge_.getResource(url);
+      },
+      std::move(cbs));
+  debugWindow_->loadDebugPage(root);
+  debugWindow_->setGeometrySaver([this]() { saveDebugWindowGeometry(); });
+
+  if (db_.isOpen()) {
+    auto dws = db_.loadWindowSettings("debug");
+    if (dws.width > 0 && dws.height > 0) {
+      debugWindow_->restoreGeometry(dws.x, dws.y, dws.width, dws.height,
+                                    false);
+    }
+  }
+}
+
 MainComponent::MainComponent()
     : webViewBridge_(jsRouter_,
                      [this](std::function<void()> f) { safeCallAsync(f); }),
@@ -81,82 +189,6 @@ MainComponent::MainComponent()
   addAndMakeVisible(webViewBridge_.getMainWebComponent());
   webViewBridge_.getMainWebComponent().setBounds(0, 0, 0, 0);
 
-  // Create debug window eagerly (hidden by default).
-  // Native functions are registered inside DebugWindow's own constructor
-  // to avoid JUCE Options move-semantics losing registrations.
-  {
-    juce::String root = juce::WebBrowserComponent::getResourceProviderRoot();
-
-    DebugWindowCallbacks cbs;
-    cbs.onSignalReady = [this]() {
-      // Push cached state to the debug window so Timeline starts with data.
-      double bpm = currentBpm_.load(std::memory_order_relaxed);
-      if (bpm > 0.0) {
-        juce::DynamicObject::Ptr tempoObj = new juce::DynamicObject();
-        tempoObj->setProperty("bpm", bpm);
-        tempoObj->setProperty("samplePosition", (juce::int64)0);
-        tempoObj->setProperty("timeSigNumerator", 4);
-        tempoObj->setProperty("timeSigDenominator", 4);
-        broadcastMessage("setTempo", juce::var(tempoObj.get()));
-      }
-      // Push instrument map
-      juce::String mapJson = masterList_.getChannelMapAsJson();
-      broadcastMessage("setInstrumentMap", juce::JSON::fromString(mapJson));
-    };
-    cbs.onScanPlugins = [this]() {
-      if (pluginScanner_.isScanning())
-        return;
-      pushLogMessage("<b>[Plugins]</b> Scanning for VST3 plugins "
-                     "(incremental)...");
-      pluginScanner_.scanIncrementalAsync(db_, [this]() {
-        int count = pluginScanner_.getPluginCount();
-        pushLogMessage("<b>[Plugins]</b> Scan complete: " +
-                       juce::String(count) + " plugins found");
-        juce::String json = pluginScanner_.getPluginListAsJson();
-        broadcastMessage("setPluginList", juce::JSON::fromString(json));
-      });
-    };
-    cbs.onRescanPlugins = [this]() {
-      if (pluginScanner_.isScanning())
-        return;
-      pushLogMessage("<b>[Plugins]</b> Full rescan of VST3 plugins...");
-      pluginScanner_.rescanAsync(db_, [this]() {
-        int count = pluginScanner_.getPluginCount();
-        pushLogMessage("<b>[Plugins]</b> Rescan complete: " +
-                       juce::String(count) + " plugins found");
-        juce::String json = pluginScanner_.getPluginListAsJson();
-        broadcastMessage("setPluginList", juce::JSON::fromString(json));
-      });
-    };
-    cbs.onRequestPluginsState = [this]() {
-      safeCallAsync([this]() {
-        if (pluginScanner_.getPluginCount() > 0) {
-          juce::String json = pluginScanner_.getPluginListAsJson();
-          juce::String call =
-              "setPluginList('" + WebViewBridge::escapeForJS(json) + "')";
-          pushToDebugWindow(call);
-        }
-      });
-    };
-
-    cbs.onForwardMessage = [this](const juce::String &type,
-                                  const juce::var &payload) {
-      safeCallAsync(
-          [this, type, payload]() { jsRouter_.handleMessage(type, payload); });
-    };
-
-    debugWindow_ = std::make_unique<DebugWindow>(
-        [this](const juce::String &url) {
-          return webViewBridge_.getResource(url);
-        },
-        std::move(cbs));
-    debugWindow_->loadDebugPage(root);
-
-    // Wire geometry saving (actual restore happens in init step 7
-    // after the database is opened).
-    debugWindow_->setGeometrySaver([this]() { saveDebugWindowGeometry(); });
-  }
-
   setSize(800, 600);
 
   // Kick off phased async initialization so the splash screen can paint
@@ -167,6 +199,7 @@ MainComponent::MainComponent()
   // Initialize the bridge for UI testing on the main window using port 9223
   jsTestBridge_ = std::make_unique<JsTestBridge>(
       webViewBridge_.getMainWebComponent(), 9223);
+  logStartupPhase("MainComponent ctor");
 }
 
 void MainComponent::addInitMessage(const juce::String &msg) {
@@ -174,39 +207,212 @@ void MainComponent::addInitMessage(const juce::String &msg) {
   repaint();
 }
 
-void MainComponent::initializeApp() { initExpressionMaps(); }
-
-void MainComponent::initExpressionMaps() {
-  // Scan for expression maps in Dorico directories
-  addInitMessage("Scanning expression maps...");
-  xmapLibrary_.scanDefaultDirectories();
-  safeCallAsync([this]() { initInstrumentBrowser(); });
+void MainComponent::initializeApp() {
+  // Compile built-in and archived Dorico bridge maps in the background so they
+  // never block opening the window or accepting Dorico on TCP port 5252.
+  startBackgroundBridgeLoad();
+  initLuaPlugins();
 }
 
-void MainComponent::initInstrumentBrowser() {
-  // Load Dorico instrument browser
-  addInitMessage("Loading Dorico instruments...");
-  if (instrumentBrowser_.loadFromDorico()) {
+void MainComponent::startBackgroundInstrumentBrowserLoad(
+    std::string cachedJson) {
+  if (instrumentBrowserFuture_.valid() || instrumentBrowserLoaded_)
+    return;
+  auto cancel = startupBackgroundCancel_;
+  auto promise =
+      std::make_shared<std::promise<std::shared_ptr<InstrumentBrowserLoadResult>>>();
+  instrumentBrowserFuture_ = promise->get_future().share();
+
+  juce::Component::SafePointer<MainComponent> safeThis(this);
+  startupBackgroundPool_.addJob(
+      [cachedJson = std::move(cachedJson), cancel, promise, safeThis]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto result = std::make_shared<InstrumentBrowserLoadResult>();
+        if (cancel && cancel->load(std::memory_order_relaxed)) {
+          result->cancelled = true;
+          promise->set_value(std::move(result));
+          return;
+        }
+        const std::string fingerprint =
+            result->browser.computeSourceFingerprint();
+        if (!fingerprint.empty() &&
+            result->browser.loadFromCache(fingerprint, cachedJson)) {
+          result->loaded = true;
+          result->fromCache = true;
+        } else if (!cancel || !cancel->load(std::memory_order_relaxed)) {
+          if (result->browser.loadFromDorico()) {
+            result->loaded = true;
+            if (!fingerprint.empty())
+              result->cacheToPersist =
+                  result->browser.exportCacheJson(fingerprint);
+          }
+        }
+        result->elapsedMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+        promise->set_value(std::move(result));
+        juce::MessageManager::callAsync([safeThis]() {
+          if (safeThis != nullptr)
+            safeThis->applyInstrumentBrowserResult();
+        });
+      });
+}
+
+void MainComponent::applyInstrumentBrowserResult() {
+  if (instrumentBrowserLoaded_ || !instrumentBrowserFuture_.valid())
+    return;
+  const auto result = instrumentBrowserFuture_.get();
+  if (!result || result->cancelled)
+    return;
+  instrumentBrowserLoaded_ = true;
+  if (result->loaded) {
+    instrumentBrowser_ = std::move(result->browser);
+    if (!result->fromCache && !result->cacheToPersist.empty() && db_.isOpen())
+      db_.saveSetting(kDoricoInstrumentsCacheKey, result->cacheToPersist);
+
     // Percussion maps play an unlisted instrument as one of the same sound.
     std::map<std::string, std::string> soundIds;
     for (const auto &instrument : instrumentBrowser_.getInstruments())
-      soundIds[instrument.entityID.toStdString()] = instrument.musicXMLSoundID.toStdString();
+      soundIds[instrument.entityID.toStdString()] =
+          instrument.musicXMLSoundID.toStdString();
     setPercussionSoundIds(std::move(soundIds));
+    bool anyPercussionStrip = false;
+    for (auto *strip : mixer_.getAllStrips()) {
+      if (strip->percussionMap) {
+        strip->rebuildAnnotatorChain();
+        anyPercussionStrip = true;
+      }
+    }
     pushLogMessage(
         "<b>[Setup]</b> Loaded " +
         juce::String((int)instrumentBrowser_.getInstruments().size()) +
-        " instruments from Dorico");
+        " instruments from Dorico" +
+        (result->fromCache ? " (cached)" : ""));
+    logStartupPhase(juce::String("Background Dorico instruments ready (") +
+                    (result->fromCache ? "cache hit, " : "XML parse, ") +
+                    "worker " + juce::String(result->elapsedMs) + "ms)");
+
+    if (webViewBridge_.isLoaded()) {
+      broadcastMessage("setDoricoInstruments",
+                       instrumentBrowser_.getInstrumentsAsVar());
+      if (anyPercussionStrip)
+        pushMixerState(false);
+    }
+    if (const auto found = toolWindows_.find("chairs");
+        found != toolWindows_.end()) {
+      pushChairState();
+      found->second->sendMessage("setDoricoInstruments",
+                                 instrumentBrowser_.getInstrumentsAsVar());
+    }
   } else {
     pushLogMessage("<b>[Setup]</b> Could not load Dorico instruments", true);
+    logStartupPhase("Background Dorico instruments unavailable");
   }
-  safeCallAsync([this]() { initPlaceholder(); });
 }
 
-void MainComponent::initPlaceholder() {
-  // Ensemble is now loaded from DB after db_.open() (init step 7+).
-  // This step is kept as a placeholder for the splash screen message.
-  addInitMessage("Loading instrument selections...");
-  safeCallAsync([this]() { initLuaPlugins(); });
+void MainComponent::ensureInstrumentBrowserLoaded() {
+  if (instrumentBrowserLoaded_)
+    return;
+  if (instrumentBrowserFuture_.valid()) {
+    instrumentBrowserFuture_.wait();
+    applyInstrumentBrowserResult();
+    return;
+  }
+  const std::string fingerprint = instrumentBrowser_.computeSourceFingerprint();
+  bool loaded = false;
+  bool fromCache = false;
+  if (!fingerprint.empty() && db_.isOpen()) {
+    loaded = instrumentBrowser_.loadFromCache(
+        fingerprint, db_.loadSetting(kDoricoInstrumentsCacheKey));
+    fromCache = loaded;
+  }
+  if (!loaded && instrumentBrowser_.loadFromDorico()) {
+    loaded = true;
+    if (!fingerprint.empty() && db_.isOpen()) {
+      const auto exported = instrumentBrowser_.exportCacheJson(fingerprint);
+      if (!exported.empty())
+        db_.saveSetting(kDoricoInstrumentsCacheKey, exported);
+    }
+  }
+  if (loaded) {
+    std::map<std::string, std::string> soundIds;
+    for (const auto &instrument : instrumentBrowser_.getInstruments())
+      soundIds[instrument.entityID.toStdString()] =
+          instrument.musicXMLSoundID.toStdString();
+    setPercussionSoundIds(std::move(soundIds));
+    for (auto *strip : mixer_.getAllStrips()) {
+      if (strip->percussionMap)
+        strip->rebuildAnnotatorChain();
+    }
+    logStartupPhase(juce::String("Dorico instruments loaded synchronously (") +
+                    (fromCache ? "cache hit)" : "XML parse)"));
+  }
+  instrumentBrowserLoaded_ = true;
+}
+
+void MainComponent::startBackgroundExpressionMapScan() {
+  if (expressionMapIndexLoaded_ || expressionMapScanFuture_.valid())
+    return;
+  juce::Array<juce::File> extraDirs;
+  if (db_.isOpen()) {
+    const auto saved = juce::JSON::parse(
+        juce::String(db_.loadSetting("expression_map_source_dirs", "[]")));
+    if (saved.isArray()) {
+      for (const auto &item : *saved.getArray()) {
+        const juce::File directory(item.toString());
+        if (directory.isDirectory())
+          extraDirs.add(directory);
+      }
+    }
+  }
+  auto cancel = startupBackgroundCancel_;
+  auto *library = &xmapLibrary_;
+  auto promise = std::make_shared<std::promise<void>>();
+  expressionMapScanFuture_ = promise->get_future().share();
+  juce::Component::SafePointer<MainComponent> safeThis(this);
+  startupBackgroundPool_.addJob(
+      [library, extraDirs, cancel, promise, safeThis]() {
+        const auto t0 = std::chrono::steady_clock::now();
+        library->scanDefaultDirectories(cancel.get());
+        for (const auto &dir : extraDirs) {
+          if (cancel && cancel->load(std::memory_order_relaxed))
+            break;
+          library->scanDirectory(dir, cancel.get());
+        }
+        const bool wasCancelled =
+            cancel && cancel->load(std::memory_order_relaxed);
+        promise->set_value();
+        if (wasCancelled)
+          return;
+        const auto elapsedMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - t0)
+                .count();
+        const int count = library->size();
+        juce::MessageManager::callAsync([safeThis, elapsedMs, count]() {
+          if (safeThis != nullptr) {
+            safeThis->expressionMapIndexLoaded_ = true;
+            safeThis->logStartupPhase(
+                "Background expression map scan complete (" +
+                juce::String(count) + " maps, worker " +
+                juce::String(elapsedMs) + "ms)");
+          }
+        });
+      });
+}
+
+void MainComponent::ensureExpressionMapIndexLoaded() {
+  if (expressionMapIndexLoaded_)
+    return;
+  if (expressionMapScanFuture_.valid()) {
+    expressionMapScanFuture_.wait();
+    expressionMapIndexLoaded_ = true;
+    return;
+  }
+  xmapLibrary_.scanDefaultDirectories();
+  scanPersistedExpressionMapSources();
+  expressionMapIndexLoaded_ = true;
 }
 
 void MainComponent::initLuaPlugins() {
@@ -224,6 +430,7 @@ void MainComponent::initLuaPlugins() {
   luaCatalog_.scanDefaultDirectory();
   std::cerr << "[Init] Lua plugin system ready — "
             << luaCatalog_.plugins().size() << " plugins found" << std::endl;
+  logStartupPhase("initLuaPlugins");
   safeCallAsync([this]() { initExpressionMapLibrary(); });
 }
 
@@ -267,6 +474,7 @@ void MainComponent::initExpressionMapLibrary() {
   // Wire metronome tracker unconditionally — prominence annotations
   // work even without an expression map.
   noteTracker.setMetronomeTracker(&metronomeTracker_);
+  logStartupPhase("initExpressionMapLibrary");
   safeCallAsync([this]() { initMidiServer(); });
 }
 
@@ -1033,6 +1241,7 @@ void MainComponent::initMidiServer() {
 
     startTimer(20); // 20ms tick for subnotes
   }
+  logStartupPhase("initMidiServer (TCP port 5252 listening)");
   safeCallAsync([this]() { initAudioDevice(); });
 }
 
@@ -1088,6 +1297,7 @@ void MainComponent::initAudioDevice() {
     // Also register after an initial device failure so Settings can recover.
     deviceManager.addAudioCallback(this);
   }
+  logStartupPhase("initAudioDevice");
   safeCallAsync([this]() { initDatabase(); });
 }
 
@@ -1097,14 +1307,22 @@ void MainComponent::initDatabase() {
   // Open SQLite database
   auto dbFile = FiddleConfig::getAppDataDir().getChildFile("fiddle.db");
   db_.open(dbFile);
+  // Load Dorico instruments in the background right away (fast SQLite cache
+  // hit when Dorico XML files are unchanged, XML parse off-thread otherwise).
+  startBackgroundInstrumentBrowserLoad(
+      db_.loadSetting(kDoricoInstrumentsCacheKey));
   mixer_.setRenderWorkerCount(juce::String(db_.loadSetting("audio_render_workers", "1")).getIntValue());
   // Settings > Windows: without it, save and keep window positions as usual
   // even after a Restart Fiddle relaunch.
   if (db_.loadSetting(kReturnWindowsAfterRestartSetting, "1") != "1")
     LaunchWindowPlacement::instance().settle();
-  scanPersistedExpressionMapSources();
   migrateLegacyLibraryPatches();
   migrateLibraryMaps();
+  // Index Dorico's on-disk .doricolib expression maps off the message thread
+  // (modern maps already live in SQLite; disk index is only needed for manual
+  // disk browsing and legacy fallback).
+  if (!expressionMapIndexLoaded_)
+    startBackgroundExpressionMapScan();
   if (auto *repository = db_.getLibraryRoutingRepository())
     catalogMapSnapshot_ = mapDefinitions(repository->listMaps());
 
@@ -1112,8 +1330,10 @@ void MainComponent::initDatabase() {
   // This must happen immediately after db_.open() so that all downstream
   // code (pushDagHistory, pushBranches, stateManager) can use it.
   if (auto *storage = db_.getVersionStorage()) {
+    // Reclaim unreferenced version objects without running a synchronous
+    // full-file VACUUM on the message thread during startup.
     const auto garbageCollection =
-        storage->garbageCollectUnreferencedObjects(true);
+        storage->garbageCollectUnreferencedObjects(false);
     if (!garbageCollection.succeeded()) {
       std::cerr << "[MainComponent] Version-object garbage collection failed: "
                 << garbageCollection.error << std::endl;
@@ -1122,78 +1342,81 @@ void MainComponent::initDatabase() {
       std::cerr << "[MainComponent] Version-object garbage collection removed "
                 << garbageCollection.fiddleStatesRemoved << " states and "
                 << garbageCollection.stripBlobsRemoved << " strip blobs"
-                << (garbageCollection.compacted ? "; database compacted" : "")
                 << std::endl;
     }
 
     versionStore_ = std::make_unique<versioning::VersionStore>(*storage);
 
+    auto allBranches = versionStore_->getStorage().listBranches();
     // On first run, the branches table is empty — seed with an empty root.
-    if (versionStore_->getStorage().listBranches().empty()) {
+    if (allBranches.empty()) {
       versionStore_->initializeEmpty();
+      allBranches = versionStore_->getStorage().listBranches();
       std::cerr << "[MainComponent] VersionStore seeded with empty root"
                 << std::endl;
     } else {
       std::cerr << "[MainComponent] VersionStore loaded ("
-                << versionStore_->getStorage().listBranches().size()
-                << " branches)" << std::endl;
+                << allBranches.size() << " branches)" << std::endl;
     }
 
+    // Cache each branch's head Version once so dedup + orphan checks avoid
+    // repeated SQLite queries on every startup.
+    std::map<versioning::VersionId, std::optional<versioning::Version>>
+        headVersions;
+    auto headVersionOf = [&](const versioning::VersionId &headId)
+        -> const std::optional<versioning::Version> & {
+      auto [it, inserted] = headVersions.emplace(headId, std::nullopt);
+      if (inserted)
+        it->second = versionStore_->getStorage().getVersion(headId);
+      return it->second;
+    };
+
     // ── Dedup guard: remove stale duplicate-named branches ───────────────
-    // This can accumulate during development if the DB is partially reset
-    // without wiping the branches table. For each duplicate name, keep the
-    // branch whose head version is most recent (highest created_at); delete
-    // the others.
+    std::set<versioning::BranchId> removedBranches;
     {
-      auto allBranches = versionStore_->getStorage().listBranches();
-      // Map name → (branchId, headId, createdAt)
       std::map<std::string, std::tuple<versioning::BranchId,
                                        versioning::VersionId, std::string>>
           bestByName;
 
       for (const auto &[bid, name, headId] : allBranches) {
         std::string headCreatedAt;
-        if (auto ver = versionStore_->getStorage().getVersion(headId))
+        if (const auto &ver = headVersionOf(headId))
           headCreatedAt = ver->createdAt;
 
         auto it = bestByName.find(name);
         if (it == bestByName.end()) {
           bestByName[name] = {bid, headId, headCreatedAt};
         } else {
-          // Keep whichever head is newer
           const std::string &existingTs = std::get<2>(it->second);
           if (headCreatedAt > existingTs) {
-            // Current entry is older — delete it
+            const auto staleId = std::get<0>(it->second);
             std::cerr << "[MainComponent] Dedup: removing stale branch '"
-                      << name << "' id=" << std::get<0>(it->second)
-                      << std::endl;
-            versionStore_->deleteBranch(std::get<0>(it->second));
+                      << name << "' id=" << staleId << std::endl;
+            versionStore_->deleteBranch(staleId);
+            removedBranches.insert(staleId);
             it->second = {bid, headId, headCreatedAt};
           } else {
-            // New entry is older — delete it
             std::cerr << "[MainComponent] Dedup: removing stale branch '"
                       << name << "' id=" << bid << std::endl;
             versionStore_->deleteBranch(bid);
+            removedBranches.insert(bid);
           }
         }
       }
     }
 
     // ── Orphan guard: remove branches whose head version is claimed by a
-    // different branch. This catches the case where a stale branch record
-    // points to a version whose branchId is already owned by another branch.
-    {
-      auto allBranches = versionStore_->getStorage().listBranches();
-      for (const auto &[bid, name, headId] : allBranches) {
-        auto ver = versionStore_->getStorage().getVersion(headId);
-        if (ver && !ver->branchId.empty() && ver->branchId != bid) {
-          std::cerr << "[MainComponent] Orphan branch '" << name
-                    << "' (id=" << bid << "): head version belongs to branch "
-                    << ver->branchId << " — removing record only." << std::endl;
-          // Only delete the branch record; its versions belong to another
-          // branch and must not be removed.
-          versionStore_->getStorage().deleteBranch(bid);
-        }
+    // different branch.
+    for (const auto &[bid, name, headId] : allBranches) {
+      if (removedBranches.count(bid) > 0)
+        continue;
+      const auto &ver = headVersionOf(headId);
+      if (ver && !ver->branchId.empty() && ver->branchId != bid) {
+        std::cerr << "[MainComponent] Orphan branch '" << name
+                  << "' (id=" << bid << "): head version belongs to branch "
+                  << ver->branchId << " — removing record only." << std::endl;
+        versionStore_->getStorage().deleteBranch(bid);
+        removedBranches.insert(bid);
       }
     }
 
@@ -1202,17 +1425,14 @@ void MainComponent::initDatabase() {
     stateManager_.setVersionStore(versionStore_.get());
     stateManager_.setRoutingRepository(db_.getLibraryRoutingRepository());
 
-    // Track the current branch (default to first branch, i.e. "Main").
-    auto allBranches = versionStore_->getStorage().listBranches();
-    if (!allBranches.empty()) {
-      currentBranchId_ = std::get<0>(allBranches[0]);
+    // Track the current branch (default to first remaining branch, i.e. "Main").
+    for (const auto &[bid, name, headId] : allBranches) {
+      if (removedBranches.count(bid) > 0)
+        continue;
+      currentBranchId_ = bid;
       stateManager_.setCurrentBranchId(currentBranchId_);
-
-      // Initialise currentVersionId_ so the History window can highlight
-      // the loaded version immediately on first open.
-      auto headOpt = versionStore_->getBranchHead(currentBranchId_);
-      if (headOpt)
-        currentVersionId_ = *headOpt;
+      currentVersionId_ = headId;
+      break;
     }
   } else {
     std::cerr << "[MainComponent] WARNING: VersionStore not available — "
@@ -1220,18 +1440,22 @@ void MainComponent::initDatabase() {
               << std::endl;
   }
 
-  // Now that the DB is open, restore debug window geometry + visibility.
-  if (debugWindow_) {
+  // Only instantiate the Debug window WKWebView at startup if it was left open.
+  {
     auto dws = db_.loadWindowSettings("debug");
     std::cerr << "[DebugWindow] Loaded settings: visible="
               << (dws.visible ? "true" : "false") << std::endl;
-    if (dws.width > 0 && dws.height > 0) {
-      debugWindow_->restoreGeometry(dws.x, dws.y, dws.width, dws.height,
-                                    dws.visible);
-      LaunchWindowPlacement::instance().remember(*debugWindow_,
-                                                 debugWindow_->getBounds());
+    if (dws.visible) {
+      ensureDebugWindow();
+      if (dws.width > 0 && dws.height > 0) {
+        debugWindow_->restoreGeometry(dws.x, dws.y, dws.width, dws.height,
+                                      true);
+        LaunchWindowPlacement::instance().remember(*debugWindow_,
+                                                   debugWindow_->getBounds());
+      } else {
+        debugWindow_->setVisible(true);
+      }
     }
-    // If no saved geometry, window stays hidden (constructor default).
   }
 
   // Restore history window if it was previously visible.
@@ -1322,6 +1546,7 @@ void MainComponent::initDatabase() {
     cs->set_version_id(currentVersionId_);
     server->setCachedConfigStatus(msg);
   }
+  logStartupPhase("initDatabase");
   safeCallAsync([this]() { initPluginsAndStrips(); });
 }
 
@@ -1469,6 +1694,7 @@ void MainComponent::initPluginsAndStrips() {
 
   // Wait for the WebView to signal it's ready before dismissing splash
   addInitMessage("Preparing interface...");
+  logStartupPhase("initPluginsAndStrips (startup complete, plugins queued)");
 }
 
 bool MainComponent::saveConfig(const std::optional<std::string> &newBranchName) {
@@ -2058,6 +2284,8 @@ void MainComponent::loadStripsFromDB() {
 
       // Restore expression map
       if (!row.expressionMapEntityID.empty()) {
+        if (row.expressionMapSourceXml.isEmpty())
+          ensureExpressionMapIndexLoaded();
         auto data = xmapLibrary_.loadPersisted(row.expressionMapEntityID,
                                                row.expressionMapSourceXml);
         if (data) {
@@ -2220,6 +2448,8 @@ ProjectRestoreService &MainComponent::projectRestoreService() {
     };
     callbacks.loadMap = [this](const std::string &id,
                                const juce::String &sourceXml) {
+      if (sourceXml.isEmpty())
+        ensureExpressionMapIndexLoaded();
       return xmapLibrary_.loadPersisted(id, sourceXml);
     };
     callbacks.resolveLua = [this](const std::string &name) { return luaCatalog_.resolvePluginPath(name); };
@@ -2627,6 +2857,9 @@ void MainComponent::setRestoreReport(const juce::var &report) {
 
 MainComponent::~MainComponent() {
   stopTimer();
+  if (startupBackgroundCancel_)
+    startupBackgroundCancel_->store(true, std::memory_order_relaxed);
+  startupBackgroundPool_.removeAllJobs(true, 10000);
   toolWindows_.clear();
   agentControlServer_.reset();
   // Stop incoming transport/MIDI callbacks before destroying the render
@@ -2975,6 +3208,7 @@ void MainComponent::showView(const juce::String &viewId) {
       {"timeline", "timeline"}, {"event-log", "eventlog"},
       {"plugins", "plugins"}, {"midi-capture", "capture"}};
   if (const auto found = debugTabs.find(viewId); found != debugTabs.end()) {
+    ensureDebugWindow();
     if (debugWindow_) {
       debugWindow_->selectTab(found->second);
       debugWindow_->setMinimised(false);
@@ -3017,12 +3251,14 @@ void MainComponent::refreshToolWindow(const juce::String &id) {
     pushUndoState();
     broadcastTemplateDirty();
     pushBridgeMapState();
-    found->second->sendMessage("setDoricoInstruments",
-        juce::JSON::fromString(instrumentBrowser_.getInstrumentsAsJson()));
+    if (instrumentBrowser_.isLoaded())
+      found->second->sendMessage("setDoricoInstruments",
+                                 instrumentBrowser_.getInstrumentsAsVar());
   }
 }
 
 void MainComponent::toggleDebugWindow() {
+  ensureDebugWindow();
   if (debugWindow_) {
     bool wasVisible = debugWindow_->isVisible();
     bool nowVisible = !wasVisible;
@@ -4266,12 +4502,15 @@ void MainComponent::setupJsHandlers() {
         broadcastMessage("setLuaPluginCatalog", juce::var(pluginArr));
       }
 
-      // Send Dorico instruments (with score order) so mixer can sort
-      juce::String instrJson = instrumentBrowser_.getInstrumentsAsJson();
-      safeCallAsync([this, instrJson]() {
-        broadcastMessage("setDoricoInstruments",
-                         juce::JSON::fromString(instrJson));
-      });
+      // Send Dorico instruments (with score order) so mixer can sort.
+      // If background load is still running, applyInstrumentBrowserResult()
+      // broadcasts setDoricoInstruments as soon as it finishes.
+      if (instrumentBrowser_.isLoaded()) {
+        const juce::var instrVar = instrumentBrowser_.getInstrumentsAsVar();
+        safeCallAsync([this, instrVar]() {
+          broadcastMessage("setDoricoInstruments", instrVar);
+        });
+      }
     }
 
     // Restore saved main window mode.
@@ -4334,17 +4573,10 @@ void MainComponent::setupJsHandlers() {
 
     // Send Dorico instruments list
     {
-      auto t0 = std::chrono::steady_clock::now();
-      juce::String instrJson = instrumentBrowser_.getInstrumentsAsJson();
-      auto t1 = std::chrono::steady_clock::now();
-      std::cerr << "[Setup] Built instrument JSON: "
-                << std::chrono::duration_cast<std::chrono::milliseconds>(t1 -
-                                                                         t0)
-                       .count()
-                << "ms, " << instrJson.length() << " chars" << std::endl;
-      safeCallAsync([this, instrJson]() {
-        broadcastMessage("setDoricoInstruments",
-                         juce::JSON::fromString(instrJson));
+      ensureInstrumentBrowserLoaded();
+      const juce::var instrVar = instrumentBrowser_.getInstrumentsAsVar();
+      safeCallAsync([this, instrVar]() {
+        broadcastMessage("setDoricoInstruments", instrVar);
       });
     }
 
@@ -4392,6 +4624,7 @@ void MainComponent::setupJsHandlers() {
           bool compacted = masterList_.reconcileAssignments(db_);
 
           // Generate Dorico config files
+          ensureInstrumentBrowserLoaded();
           DoricoConfigGenerator generator;
           auto slots = masterList_.getSlots();
           auto assignments = DoricoConfigGenerator::expandSlots(slots);
@@ -4802,10 +5035,10 @@ void MainComponent::setupJsHandlers() {
   });
   jsRouter_.registerHandler("requestDoricoInstruments",
                             [this](const juce::var &) {
-    const auto instruments = instrumentBrowser_.getInstrumentsAsJson();
-    safeCallAsync([this, instruments]() {
+    safeCallAsync([this]() {
+      ensureInstrumentBrowserLoaded();
       broadcastMessage("setDoricoInstruments",
-                       juce::JSON::fromString(instruments));
+                       instrumentBrowser_.getInstrumentsAsVar());
     });
     return;
   });
@@ -6339,6 +6572,8 @@ void MainComponent::installChairPlaybackTemplate() {
 // the Chairs window shows; it starts with "Error:" or explains a refusal when
 // ok is false.
 MainComponent::TemplateInstallResult MainComponent::installChairPlaybackTemplateNow() {
+  ensureInstrumentBrowserLoaded();
+  ensureBridgeDataLoaded();
   if (isTransportStarted_.load(std::memory_order_acquire) || noteTracker.hasActiveNotes()) {
     return {false, "Error: Stop playback and release notes before installing a playback template"};
   }
