@@ -4483,7 +4483,8 @@ void testBridgeSectionsFromChairs() {
   const auto load = [&](const fiddle::BridgeSectionInfo &info) {
     for (const auto *dir : {"orchestral-strings-bridge/r6", "orchestral-winds-bridge/woodwinds-r4",
                             "orchestral-winds-bridge/brass-r4", "orchestral-percussion-bridge/pitched-percussion-r3",
-                            "unpitched-percussion-bridge/unpitched-percussion-r5", "fretted-bridge/fretted-r2"}) {
+                            "unpitched-percussion-bridge/unpitched-percussion-r5", "fretted-bridge/fretted-r2",
+                            "keyboards-bridge/keyboards-r1"}) {
       const auto file = root.getChildFile(dir).getChildFile(info.templateFile);
       if (file.existsAsFile()) return file.loadFileAsString();
     }
@@ -4493,23 +4494,24 @@ void testBridgeSectionsFromChairs() {
       {1, "instrument.strings.violin"}, {2, "instrument.wind.flute"}, {3, "instrument.brass.horn.f"},
       {4, "instrument.pitchedpercussion.timpani"}, {5, "instrument.keyboard.piano"}, {17, "instrument.strings.viola"},
       {6, "instrument.orchestral.unpitched.snare.drum"}, {7, "instrument.fretted.classical-guitar"},
-      {8, "instrument.fretted.4-string-bass-guitar.alias.4-string-bass"}};
+      {8, "instrument.fretted.4-string-bass-guitar.alias.4-string-bass"}, {9, "instrument.pitchedpercussion.harp"}};
   REQUIRE(bridges.applyChairSections(chairs, load));
   auto status = bridges.status();
-  REQUIRE(status["documents"].size() == 6);
-  REQUIRE(status["assignments"].size() == 8); // piano keeps the universal map
+  REQUIRE(status["documents"].size() == 7);
+  REQUIRE(status["assignments"].size() == 9); // harp keeps the universal map
   fiddle::BridgeMapProject project; juce::String error;
   REQUIRE(fiddle::BridgeMapProject::parse(f.mixer.projectSettings().bridgeMapsJson, project, error));
-  REQUIRE(project.sections.size() == 6);
+  REQUIRE(project.sections.size() == 7);
   REQUIRE(project.assignments.at({0, 2}) == project.sections.at("strings"));
   REQUIRE(project.assignments.at({1, 2}) == project.sections.at("strings"));
   REQUIRE(project.assignments.at({0, 5}) == project.sections.at("pitched-percussion"));
-  REQUIRE(!project.assignments.count({0, 6}));
+  REQUIRE(project.assignments.at({0, 6}) == project.sections.at("keyboards"));
   REQUIRE(project.assignments.at({0, 7}) == project.sections.at("unpitched-percussion"));
   REQUIRE(project.documents.at(project.sections.at("unpitched-percussion"))->percussionMapId
           == "drumkitmap.user.Fiddle.OrchestralUnpitchedPercussion.r5");
   REQUIRE(project.assignments.at({0, 8}) == project.sections.at("fretted"));
   REQUIRE(project.assignments.at({0, 9}) == project.sections.at("fretted"));
+  REQUIRE(!project.assignments.count({0, 10})); // harp keeps the universal map
   // Reapplying unchanged chairs records nothing.
   const auto before = f.mixer.projectSettings().bridgeMapsJson;
   REQUIRE(bridges.applyChairSections(chairs, load));
@@ -4527,7 +4529,7 @@ void testBridgeSectionsFromChairs() {
   REQUIRE(bridges.applyChairSections(chairs, load));
   REQUIRE(fiddle::BridgeMapProject::parse(f.mixer.projectSettings().bridgeMapsJson, project, error));
   REQUIRE(project.assignments.at({0, 2}) == r3->contentHash);
-  REQUIRE(project.documents.size() == 6); // the unused built-in strings revision is dropped
+  REQUIRE(project.documents.size() == 7); // the unused built-in strings revision is dropped
   busy = true;
   REQUIRE(!bridges.applyChairSections(chairs, load));
   busy = false;
@@ -4554,7 +4556,7 @@ void testBridgeSectionsFromChairs() {
   REQUIRE(project.sections.at("strings") != r3->contentHash);
   REQUIRE(project.assignments.at({0, 2}) == project.sections.at("strings"));
   REQUIRE(project.assignments.at({1, 2}) == project.sections.at("strings"));
-  REQUIRE(project.documents.size() == 6 && !project.documents.count(r3->contentHash));
+  REQUIRE(project.documents.size() == 7 && !project.documents.count(r3->contentHash));
   REQUIRE(project.documents.at(project.sections.at("strings"))->revision == 6);
   status = bridges.status();
   REQUIRE(!bool(section("strings")["updateAvailable"]));

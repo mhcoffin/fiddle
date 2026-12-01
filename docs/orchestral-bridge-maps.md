@@ -23,7 +23,11 @@ every other instrument on the universal map. There is no manual assignment
 step; see [bridge maps](bridge-map-authoring.md). A sixth, non-orchestral
 section followed on 2026-11-11: [Fretted r1](../experiments/fretted-bridge/README.md)
 for guitars, basses, lutes and Dorico's other fretted instruments (not yet
-host-verified).
+host-verified). A seventh section followed on 2026-11-30:
+[Keyboards r1](../experiments/keyboards-bridge/README.md) for struck and plucked
+keyboards (piano, celesta, harpsichord and clavichord), using note-velocity
+dynamics on all 25 base rows and omitting pedal PTs so Dorico keeps sending
+native CC64/CC66/CC67 pedal controllers (not yet host-verified).
 
 ## Wire schema 2 (2026-10-19)
 

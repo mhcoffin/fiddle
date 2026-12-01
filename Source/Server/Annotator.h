@@ -166,13 +166,13 @@ public:
   /// velocity for velocity-dynamics notes, CC1 for controller-dynamics ones.
   void onNoteStart(fiddle::Note &note, const AnnotatorContext &ctx) override {
     pinned_ = hasPinnedPlayback(note);
+    controllerDynamics_ = note.dynamics_mode() == fiddle::Note::CC;
     dynamics_ = ctx.doricoDynamics;
     if (!pinned_)
       return;
-    const bool controller = note.dynamics_mode() == fiddle::Note::CC;
     const bool unpitched = ctx.isUnpitched || isUnpitchedBridgeNote(note);
-    PinnedDynamics::apply(note, dynamics_, collectInputTechniqueIds(note), !controller,
-                          controller ? std::vector<int>{1} : std::vector<int>{}, 1.0f,
+    PinnedDynamics::apply(note, dynamics_, collectInputTechniqueIds(note), !controllerDynamics_,
+                          controllerDynamics_ ? std::vector<int>{1} : std::vector<int>{}, 1.0f,
                           ctx.sampleRate, unpitched);
   }
   /// A note sent at written length still gets the project's Dorico duration
@@ -187,11 +187,19 @@ public:
   }
   double durationAdjustMs() const override { return durationAdjustMs_; }
   bool onCC(const fiddle::MidiEvent &event, const AnnotatorContext &) override {
-    return !(pinned_ && event.has_cc() && event.cc().controller_number() == 1);
+    if (!event.has_cc())
+      return true;
+    const int cc = static_cast<int>(event.cc().controller_number());
+    // CC102–CC119 are Dorico bridge dimension encoding — never forward to the VST
+    // even when a chair uses the legacy universal Fiddle map without a layer map.
+    if (cc >= 102 && cc <= 119)
+      return false;
+    return !(pinned_ && controllerDynamics_ && cc == 1);
   }
   void translateCC(const fiddle::MidiEvent &event, const AnnotatorContext &,
                    std::vector<fiddle::MidiInstruction> &out) override {
-    if (!pinned_ || !event.has_cc() || event.cc().controller_number() != 1)
+    if (!pinned_ || !controllerDynamics_ || !event.has_cc() ||
+        event.cc().controller_number() != 1)
       return;
     fiddle::MidiInstruction inst;
     inst.set_type(fiddle::MidiInstruction::CC);
@@ -199,12 +207,17 @@ public:
     inst.set_param2(PinnedDynamics::layerValue(dynamics_, static_cast<int>(event.cc().controller_value())));
     out.push_back(inst);
   }
+  void resetState() override {
+    pinned_ = false;
+    controllerDynamics_ = false;
+  }
   std::string name() const override { return "Passthrough"; }
 
 private:
   double durationAdjustMs_ = 0.0;
-  bool pinned_ = false;      // the last note came from a pinned bridge
-  DoricoDynamics dynamics_;  // the project's dynamics for live CC1
+  bool pinned_ = false;             // the last note came from a pinned bridge
+  bool controllerDynamics_ = false; // the last note carried dynamics on CC1
+  DoricoDynamics dynamics_;         // the project's dynamics for live CC1
 };
 
 } // namespace fiddle

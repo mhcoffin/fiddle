@@ -36,7 +36,8 @@ std::shared_ptr<const BridgeMapDocument> bridgeFor(const juce::String &instrumen
        "experiments/orchestral-percussion-bridge/pitched-percussion-r3/Fiddle-Orchestral-PitchedPercussion-r3.doricolib"},
       {BridgeSection::UnpitchedPercussion,
        "experiments/unpitched-percussion-bridge/unpitched-percussion-r5/Fiddle-Orchestral-UnpitchedPercussion-r5.doricolib"},
-      {BridgeSection::Fretted, "experiments/fretted-bridge/fretted-r2/Fiddle-Fretted-r2.doricolib"}};
+      {BridgeSection::Fretted, "experiments/fretted-bridge/fretted-r2/Fiddle-Fretted-r2.doricolib"},
+      {BridgeSection::Keyboards, "experiments/keyboards-bridge/keyboards-r1/Fiddle-Keyboards-r1.doricolib"}};
   const auto section = bridgeSectionForInstrument(instrument);
   CHECK(paths.count(section));
   auto &doc = cache[section];

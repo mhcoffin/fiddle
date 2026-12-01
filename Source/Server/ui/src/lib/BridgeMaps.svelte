@@ -23,7 +23,7 @@
     {/if}
   </summary>
   <div class="drawer-body">
-    <p class="intro">Bridge maps translate Dorico’s articulations and dynamics for each orchestral and fretted section. Other instruments use the universal Fiddle map.</p>
+    <p class="intro">Bridge maps translate Dorico’s articulations and dynamics for each orchestral, fretted and keyboard section. Other instruments use the universal Fiddle map.</p>
     <table aria-label="Section maps">
       <tbody>
         {#each sections as section (section.key)}

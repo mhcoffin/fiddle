@@ -4,12 +4,13 @@
 
 namespace fiddle {
 
-// The five orchestral bridge profiles and the fretted one. Every other
-// instrument keeps the universal Fiddle map. Membership is an explicit list of Dorico instrument
-// entity IDs (stems match their keyed variants and aliases), following each
-// profile's documented instrument coverage, not Dorico's broad sound families:
-// Dorico files timpani under drums and band/folk instruments under brass/wind.
-enum class BridgeSection { None, Strings, Woodwinds, Brass, PitchedPercussion, UnpitchedPercussion, Fretted };
+// The five orchestral bridge profiles plus fretted instruments and keyboards.
+// Every other instrument keeps the universal Fiddle map. Membership is an
+// explicit list of Dorico instrument entity IDs (stems match their keyed
+// variants and aliases), following each profile's documented instrument
+// coverage, not Dorico's broad sound families: Dorico files timpani under
+// drums and band/folk instruments under brass/wind.
+enum class BridgeSection { None, Strings, Woodwinds, Brass, PitchedPercussion, UnpitchedPercussion, Fretted, Keyboards };
 
 struct BridgeSectionInfo {
   BridgeSection section;
@@ -18,8 +19,8 @@ struct BridgeSectionInfo {
   const char *templateFile; // built-in map in Resources/BridgeMaps
 };
 
-inline const std::array<BridgeSectionInfo, 6> &bridgeSections() {
-  static const std::array<BridgeSectionInfo, 6> sections{{
+inline const std::array<BridgeSectionInfo, 7> &bridgeSections() {
+  static const std::array<BridgeSectionInfo, 7> sections{{
       {BridgeSection::Strings, "strings", "Orchestral strings", "Fiddle-Orchestral-Strings-r6.doricolib"},
       {BridgeSection::Woodwinds, "woodwinds", "Orchestral woodwinds", "Fiddle-Orchestral-Woodwinds-r4.doricolib"},
       {BridgeSection::Brass, "brass", "Orchestral brass", "Fiddle-Orchestral-Brass-r4.doricolib"},
@@ -36,6 +37,11 @@ inline const std::array<BridgeSectionInfo, 6> &bridgeSections() {
       // plus the guitarrón (experiments/fretted-bridge; a test keeps the
       // stems in step with profiles.py).
       {BridgeSection::Fretted, "fretted", "Fretted instruments", "Fiddle-Fretted-r2.doricolib"},
+      // Struck and plucked keyboards (piano, celesta, harpsichord, clavichord;
+      // experiments/keyboards-bridge; a test keeps the stems in step with
+      // profiles.py). Sustained wind/electronic keyboards (organ, accordion,
+      // synthesizer) stay outside this velocity-only profile.
+      {BridgeSection::Keyboards, "keyboards", "Keyboards", "Fiddle-Keyboards-r1.doricolib"},
   }};
   return sections;
 }
@@ -241,6 +247,11 @@ inline BridgeSection bridgeSectionForInstrument(const juce::String &entityId) {
       // which Dorico files under strings.
       {"instrument.fretted", BridgeSection::Fretted},
       {"instrument.strings.guitarrón", BridgeSection::Fretted},
+      // Keyboards r1: struck and plucked keyboards (velocity dynamics).
+      {"instrument.keyboard.piano", BridgeSection::Keyboards},
+      {"instrument.keyboard.celesta", BridgeSection::Keyboards},
+      {"instrument.keyboard.harpsichord", BridgeSection::Keyboards},
+      {"instrument.keyboard.clavichord", BridgeSection::Keyboards},
   };
   const auto matches = [&entityId](const char *stem) {
     const auto s = juce::String::fromUTF8(stem); // the guitarrón's ó

@@ -2052,10 +2052,36 @@ static void testPinnedDynamicsPerLayer() {
   // Layers without a map use the project's curve on CC1 and velocity. One
   // bridge step is 0.13 level, so where the layer's curve is steep (ff: 104
   // directly from Dorico) the result can be one value away.
+  const auto makeCC = [](int num, int val) {
+    fiddle::MidiEvent e;
+    e.mutable_cc()->set_controller_number(num);
+    e.mutable_cc()->set_controller_value(val);
+    return e;
+  };
   PassthroughAnnotator passthrough;
+  // Unpinned notes still suppress bridge dimension CCs (102-119) while
+  // forwarding musical CCs such as sustain pedal (64) and mod wheel (1).
+  A_CHECK(!passthrough.onCC(makeCC(102, 2), ctx));
+  A_CHECK(!passthrough.onCC(makeCC(119, 4), ctx));
+  A_CHECK(passthrough.onCC(makeCC(64, 127), ctx));
+  A_CHECK(passthrough.onCC(cc1, ctx));
+  out.clear();
+  passthrough.translateCC(makeCC(102, 2), ctx, out);
+  A_CHECK(out.empty());
+
+  // Pinned velocity-dynamics note (e.g. Keyboards r1): velocity is curved,
+  // while live CC1 passes through unmodified (not a dynamics stream).
   auto loud = pinnedNote("pt.natural", 2, false);
   passthrough.onNoteStart(loud, ctx);
   A_CHECK(std::abs(static_cast<int>(loud.start_velocity()) - 104) <= 1);
+  A_CHECK(passthrough.onCC(cc1, ctx));
+  A_CHECK(passthrough.onCC(makeCC(64, 127), ctx));
+  A_CHECK(!passthrough.onCC(makeCC(106, 1), ctx));
+  out.clear();
+  passthrough.translateCC(cc1, ctx, out);
+  A_CHECK(out.empty());
+
+  // Pinned controller-dynamics note: CC1 is intercepted and curved.
   auto held = pinnedNote("pt.natural", 2, true);
   passthrough.onNoteStart(held, ctx);
   A_CHECK(held.during_note_size() == 1 && held.during_note(0).param1() == 1 &&
@@ -2064,6 +2090,12 @@ static void testPinnedDynamicsPerLayer() {
   A_CHECK(!passthrough.onCC(cc1, ctx));
   passthrough.translateCC(cc1, ctx, out);
   A_CHECK(out.size() == 1 && out[0].param1() == 1 && out[0].param2() == 87);
+  A_CHECK(!passthrough.onCC(makeCC(102, 2), ctx));
+  out.clear();
+  passthrough.translateCC(makeCC(102, 2), ctx, out);
+  A_CHECK(out.empty());
+  passthrough.resetState();
+  A_CHECK(passthrough.onCC(cc1, ctx));
 }
 
 static void testDynamicsOverridesParse() {

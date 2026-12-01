@@ -1554,6 +1554,7 @@ add_custom_command(TARGET FiddleServer POST_BUILD
         "${CMAKE_CURRENT_SOURCE_DIR}/experiments/orchestral-percussion-bridge/pitched-percussion-r3/Fiddle-Orchestral-PitchedPercussion-r3.doricolib"
         "${CMAKE_CURRENT_SOURCE_DIR}/experiments/unpitched-percussion-bridge/unpitched-percussion-r5/Fiddle-Orchestral-UnpitchedPercussion-r5.doricolib"
         "${CMAKE_CURRENT_SOURCE_DIR}/experiments/fretted-bridge/fretted-r2/Fiddle-Fretted-r2.doricolib"
+        "${CMAKE_CURRENT_SOURCE_DIR}/experiments/keyboards-bridge/keyboards-r1/Fiddle-Keyboards-r1.doricolib"
         "$<TARGET_FILE_DIR:FiddleServer>/../Resources/BridgeMaps")
 # Score tests (tests/score/generated): FiddleServer's score-test recorder reads them here.
 # Synced on every build, so a regenerated score reaches the app even when

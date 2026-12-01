@@ -30,7 +30,9 @@ documented elsewhere; this list records the remaining work and intended order.
   remain. Historical r2 allocations/captures are frozen. A structured bridge
   editor is later work; the guitar bridge is
   [Fretted r1](../experiments/fretted-bridge/README.md) (2026-11-11, not yet
-  host-verified). Source-derived decoding and advanced
+  host-verified) and the keyboard bridge is
+  [Keyboards r1](../experiments/keyboards-bridge/README.md) (2026-11-30,
+  velocity-dynamics bases, not yet host-verified). Source-derived decoding and advanced
   XML revision editing are implemented; r3 host acceptance is pending.
   **Woodwinds/brass (2026-10-16):** [r1 candidates](../experiments/orchestral-winds-bridge/README.md)
   are generated with complete inventories and allocation tables. Woodwinds:

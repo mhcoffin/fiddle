@@ -82,7 +82,9 @@ both set gives every new project made from it the click
 
 `on_cc` sees each live controller on the layer's channel, before the
 expression map does: `cc.number`, `cc.value` (0–127) and `cc.channel`
-(1–16) can be changed, and `cc.drop = true` drops it.
+(1–16) can be changed, and `cc.drop = true` drops it. Controllers 102–119 are
+reserved for Dorico bridge encoding and are suppressed before reaching the
+instrument (even on layers without an expression map).
 
 ### ctx
 

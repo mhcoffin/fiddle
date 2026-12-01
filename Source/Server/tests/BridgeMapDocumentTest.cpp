@@ -819,7 +819,21 @@ void tests() {
   CHECK(section("instrument.pitchedpercussion.timpani") == BridgeSection::PitchedPercussion);
   CHECK(section("instrument.pitchedpercussion.bells.tubular.alias.chimes") == BridgeSection::PitchedPercussion);
   CHECK(section("instrument.pitchedpercussion.almglocken") == BridgeSection::None);
-  CHECK(section("instrument.keyboard.piano") == BridgeSection::None);
+  CHECK(section("instrument.keyboard.piano") == BridgeSection::Keyboards);
+  CHECK(section("instrument.keyboard.piano.alias.pianoforte") == BridgeSection::Keyboards);
+  CHECK(section("instrument.keyboard.piano.electric") == BridgeSection::Keyboards);
+  CHECK(section("instrument.keyboard.piano.honky-tonk") == BridgeSection::Keyboards);
+  CHECK(section("instrument.keyboard.celesta") == BridgeSection::Keyboards);
+  CHECK(section("instrument.keyboard.celesta.alias.celeste") == BridgeSection::Keyboards);
+  CHECK(section("instrument.keyboard.harpsichord") == BridgeSection::Keyboards);
+  CHECK(section("instrument.keyboard.clavichord") == BridgeSection::Keyboards);
+  // Sustained wind/electronic keyboards stay outside the velocity-only Keyboards profile.
+  CHECK(section("instrument.keyboard") == BridgeSection::None);
+  CHECK(section("instrument.keyboard.organ") == BridgeSection::None);
+  CHECK(section("instrument.keyboard.organ.grandstaff") == BridgeSection::None);
+  CHECK(section("instrument.keyboard.accordion") == BridgeSection::None);
+  CHECK(section("instrument.keyboard.synthesizer") == BridgeSection::None);
+  CHECK(section("instrument.generic.grandstaff") == BridgeSection::None);
   CHECK(section("instrument.orchestral.unpitched.snare.drum") == BridgeSection::UnpitchedPercussion);
   CHECK(section("instrument.band.unpitched.tomtom.high.alias.tom-high") == BridgeSection::UnpitchedPercussion);
   CHECK(section("instrument.orchestral.unpitched.hihat.pedal") == BridgeSection::UnpitchedPercussion);
@@ -854,6 +868,7 @@ void tests() {
         : info.section == BridgeSection::Brass ? "experiments/orchestral-winds-bridge/brass-r4/"
         : info.section == BridgeSection::PitchedPercussion ? "experiments/orchestral-percussion-bridge/pitched-percussion-r3/"
         : info.section == BridgeSection::Fretted ? "experiments/fretted-bridge/fretted-r2/"
+        : info.section == BridgeSection::Keyboards ? "experiments/keyboards-bridge/keyboards-r1/"
         : "experiments/unpitched-percussion-bridge/unpitched-percussion-r5/");
     const auto built = BridgeMapDocument::compile(fixture((dir + info.templateFile).c_str()), error);
     if (!built) throw std::runtime_error(std::string(info.templateFile) + ": " + error.toStdString());
@@ -862,6 +877,31 @@ void tests() {
     // The section's stems and the percussion map's instruments stay in lockstep.
     for (const auto &instrument : built->percussionInstruments)
       CHECK(section(instrument) == info.section);
+    if (info.section == BridgeSection::Keyboards) {
+      // Every Keyboards base switch carries dynamics on note velocity, not CC1.
+      const auto base = std::find_if(built->compiled->dimensions.begin(), built->compiled->dimensions.end(),
+          [](const auto &d) { return !d.key && d.number == 102; });
+      CHECK(base != built->compiled->dimensions.end() && base->values.size() == 25);
+      for (const auto &[code, val] : base->values)
+        CHECK(!val.ccDynamics);
+      BridgeMapProject kbProject;
+      kbProject.documents[built->contentHash] = built;
+      kbProject.assignments[{0, 2}] = built->contentHash;
+      NoteStreamTracker kbTracker;
+      kbTracker.setBridgeMaps(kbProject);
+      std::vector<Note> kbNotes;
+      NoteStreamTracker::Callbacks kbCallbacks;
+      kbCallbacks.onNoteStarted = [&](const Note &note) { kbNotes.push_back(note); };
+      kbTracker.setCallbacks(kbCallbacks);
+      initialize(kbTracker, *built->compiled);
+      kbTracker.processEvent(cc(102, 2)); // Natural, kMedium
+      kbTracker.processEvent(cc(106, 1)); // Muffled/Damped
+      kbTracker.processEvent(key(60, 64));
+      CHECK(kbNotes.size() == 1);
+      CHECK(kbNotes[0].dynamics_mode() == Note::VELOCITY);
+      CHECK(kbNotes[0].start_velocity() == 64);
+      CHECK((collectInputTechniqueIds(kbNotes[0]) == std::set<std::string>{"pt.natural", "pt.muffledDamped"}));
+    }
     if (info.section == BridgeSection::UnpitchedPercussion) {
       // r5: r4's 164 instruments + pinned beat stress.
       CHECK(built->percussionInstruments.size() == 164);

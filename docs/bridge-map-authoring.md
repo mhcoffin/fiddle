@@ -188,7 +188,7 @@ project and can't be pinned:
 | Switches | expression map switches before notes *(pinned at 10 ticks)* |
 | Timing | humanize start positions; humanize end positions; default unmeasured tremolo length; consider tempo changes in tremolos; in trills |
 | Dynamic curve | curve power, minimum and maximum level *(pinned linear, −8..8)* |
-| Humanize and stress | humanize written dynamic (pitched, unpitched); reset level for short consecutive gradual dynamics of the same direction; first-beat and other-beat increases (pitched, unpitched) *(pinned at 0 since strings r6 / woodwinds r4 / brass r4 / pitched percussion r3 / unpitched percussion r5 / fretted r2)* |
+| Humanize and stress | humanize written dynamic (pitched, unpitched); reset level for short consecutive gradual dynamics of the same direction; first-beat and other-beat increases (pitched, unpitched) *(pinned at 0 since strings r6 / woodwinds r4 / brass r4 / pitched percussion r3 / unpitched percussion r5 / fretted r2 / keyboards r1)* |
 | Articulation dynamics | accents, marcato, tenuto, ghost notes *(pinned at 0)* |
 | Pitch contour | use pitch contour emphasis; scale of its effect; maximum effect on dynamics |
 | Voice balancing | use polyphonic instrument voice balancing; percentage of its effect |
