@@ -530,6 +530,40 @@ void testStateCaptureQuiescesRendering() {
 
 } // namespace
 
+void testInitialStateRestoreSkipsRedundantCaptures() {
+  fiddle::HostedPluginSlot slot(fiddle::PluginSlotRole::instrument);
+  auto processor = std::make_unique<StatefulTestProcessor>(
+      StatefulTestProcessor::Kind::instrument);
+  int captures = 0;
+  processor->onCapture = [&captures] { ++captures; };
+  auto *raw = processor.get();
+
+  juce::String error;
+  CHECK(slot.installProcessor(makeDescription(99, true, 0, 2),
+                              std::move(processor), 48000.0, 64, error,
+                              /*captureInitialState=*/false));
+  CHECK(captures == 0);
+
+  // Build a valid state payload matching MockAudioProcessor::setStateInformation.
+  juce::MemoryBlock restoredState;
+  const float expectedGain = 0.625f;
+  const uint32_t counter = 7;
+  restoredState.append(&expectedGain, sizeof(expectedGain));
+  restoredState.append(&counter, sizeof(counter));
+
+  CHECK(slot.applyState(restoredState.getData(),
+                        static_cast<int>(restoredState.getSize()),
+                        /*refreshCache=*/false));
+  CHECK(captures == 0);
+  CHECK(std::abs(raw->gain() - expectedGain) < 1.0e-6f);
+  CHECK(slot.cachedState() == restoredState);
+
+  // Default refreshCache=true still captures live state from the processor.
+  CHECK(slot.applyState(restoredState.getData(),
+                        static_cast<int>(restoredState.getSize())));
+  CHECK(captures == 1);
+}
+
 int main(int argc, char **argv) {
   const juce::ScopedJuceInitialiser_GUI juceInitialiser;
   testCompatibilityMetadata();
@@ -538,6 +572,7 @@ int main(int argc, char **argv) {
   testLayoutRejectionAndDeferredReclamation();
   testMultiOutputInstrumentLayoutIsPreserved();
   testStateCaptureQuiescesRendering();
+  testInitialStateRestoreSkipsRedundantCaptures();
   if (argc >= 2) {
     const bool instrument =
         argc >= 3 && juce::String(argv[2]) == "--instrument";

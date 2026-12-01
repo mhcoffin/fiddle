@@ -202,6 +202,9 @@ public:
   /// Get all strips count.
   [[nodiscard]] int size() const;
 
+  /// Serialize all strips to a juce::var array (avoids JSON round-tripping).
+  [[nodiscard]] juce::var toVar() const;
+
   /// Serialize all strips to JSON array.
   [[nodiscard]] juce::String toJson() const;
   /// Message-thread meter snapshot. Reads IDs and atomic levels only; never

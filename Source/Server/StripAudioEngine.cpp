@@ -457,6 +457,7 @@ bool StripAudioEngine::insert(const AudioInsertSnapshot &snapshot,
   rebuildGraph();
   notifyChanged(notify);
 
+  const bool hasInitialState = !snapshot.pluginState.isEmpty();
   const std::weak_ptr<std::atomic<bool>> weakAlive = alive_;
   entry->hosted->loadPlugin(
       snapshot.description, formatManager, sampleRate_, blockSize_,
@@ -469,7 +470,7 @@ bool StripAudioEngine::insert(const AudioInsertSnapshot &snapshot,
         if (success) {
           if (!state.isEmpty())
             entry->hosted->applyState(state.getData(),
-                                      static_cast<int>(state.getSize()));
+                                      static_cast<int>(state.getSize()), false);
           entry->hosted->setBypassed(entry->requestedBypassed);
         } else {
           entry->hosted->markMissing(entry->description, state, error);
@@ -482,7 +483,8 @@ bool StripAudioEngine::insert(const AudioInsertSnapshot &snapshot,
         }
         if (completion)
           completion(success, error);
-      });
+      },
+      hasInitialState);
   return true;
 }
 

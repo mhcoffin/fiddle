@@ -275,8 +275,6 @@ ProjectRestoreService::restore(const versioning::FiddleState &state) {
                         [session, current, id, uid = blob.pluginUid, bytes, done](bool success) {
       if (!session->cancelled && session->mixer->getStrip(id) == current) {
         if (success) {
-          if (!bytes.isEmpty())
-            current->applyPluginState(bytes.getData(), static_cast<int>(bytes.getSize()));
           (void)current->consumePluginChangeNotification();
           (void)current->consumePluginExplicitEditNotification();
           (void)current->consumePluginNonParameterStateChangeNotification();
@@ -287,7 +285,7 @@ ProjectRestoreService::restore(const versioning::FiddleState &state) {
         }
       }
       done(success, {});
-    });
+    }, bytes);
   };
 
   if (topology || convertLegacy) {

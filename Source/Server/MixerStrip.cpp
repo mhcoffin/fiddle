@@ -104,8 +104,9 @@ bool MixerStrip::capturePluginState(juce::MemoryBlock &destination) const {
   return instrumentSlot_.captureState(destination);
 }
 
-bool MixerStrip::applyPluginState(const void *data, int sizeInBytes) {
-  return instrumentSlot_.applyState(data, sizeInBytes);
+bool MixerStrip::applyPluginState(const void *data, int sizeInBytes,
+                                  bool refreshCache) {
+  return instrumentSlot_.applyState(data, sizeInBytes, refreshCache);
 }
 
 bool MixerStrip::capturePluginProgramState(
@@ -724,6 +725,7 @@ void MixerStrip::loadPlugin(const juce::PluginDescription &desc,
                             juce::AudioPluginFormatManager &formatManager,
                             std::function<void(bool)> onComplete,
                             const juce::MemoryBlock &initialState) {
+  const bool hasInitialState = !initialState.isEmpty();
   pendingInstrument_ = InstrumentSnapshot{desc, initialState};
   instrumentSlot_.loadPlugin(
       desc, formatManager, currentSampleRate_.load(std::memory_order_relaxed),
@@ -735,14 +737,15 @@ void MixerStrip::loadPlugin(const juce::PluginDescription &desc,
           pluginUid = desc.uniqueId;
           if (!initialState.isEmpty())
             applyPluginState(initialState.getData(),
-                             static_cast<int>(initialState.getSize()));
+                             static_cast<int>(initialState.getSize()), false);
         } else if (!instrumentSlot_.hasProcessor()) {
           pluginUid = desc.uniqueId;
           instrumentSlot_.markMissing(desc, initialState, error);
         }
         if (onComplete)
           onComplete(success);
-      });
+      },
+      hasInitialState);
 }
 
 bool MixerStrip::installInstrumentProcessor(

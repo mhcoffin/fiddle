@@ -467,7 +467,7 @@ int MixerModel::size() const {
   return static_cast<int>(strips_.size());
 }
 
-juce::String MixerModel::toJson() const {
+juce::var MixerModel::toVar() const {
   juce::Array<juce::var> arr;
   std::lock_guard<std::mutex> lock(stripsMutex_);
   for (const auto &s : strips_) {
@@ -477,7 +477,11 @@ juce::String MixerModel::toJson() const {
       object->setProperty("chairBusId", chairBusId(chairBusKey(*s)));
     arr.add(json);
   }
-  return juce::JSON::toString(juce::var(arr), true);
+  return juce::var(arr);
+}
+
+juce::String MixerModel::toJson() const {
+  return juce::JSON::toString(toVar(), true);
 }
 
 juce::var MixerModel::meterLevels() const {

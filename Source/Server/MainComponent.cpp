@@ -1122,6 +1122,8 @@ void MainComponent::initMidiServer() {
 
               // Restore expression map
               if (!rs.expressionMapEntityID.empty()) {
+                if (rs.expressionMapSourceXml.isEmpty())
+                  ensureExpressionMapIndexLoaded();
                 auto xmapData = xmapLibrary_.loadPersisted(
                     rs.expressionMapEntityID, rs.expressionMapSourceXml);
                 if (xmapData)
@@ -1631,6 +1633,13 @@ void MainComponent::initPluginsAndStrips() {
   // Load plugins and strips from database
   addInitMessage("Loading plugins...");
 
+  // Coalesce startup plug-in completion notifications so restoring dozens of
+  // instruments doesn't trigger a pushMixerState() + scheduleStateRebuild()
+  // storm on every single slot.
+  startupPluginBatch_ = std::make_shared<StartupPluginBatch>();
+  startupPluginBatch_->active = true;
+  startupPluginBatch_->pending = 1; // Construction barrier until queueing finishes.
+
   // Load persisted plugin listener capabilities
   listenerCapableUids_ = db_.loadListenerCapableUids();
   if (!listenerCapableUids_.empty()) {
@@ -1660,11 +1669,13 @@ void MainComponent::initPluginsAndStrips() {
   // Existing branch heads predate routing snapshots. Make the one-time
   // upgrade visible as an unsaved change so the next Fiddle or Dorico save
   // records even an intentionally empty chair roster.
+  std::optional<versioning::FiddleState> startupVersionState;
   if (versionStore_ && !currentVersionId_.empty()) {
     const auto version = versionStore_->getVersion(currentVersionId_);
-    const auto savedState =
+    startupVersionState =
         version ? versionStore_->getState(version->stateHash) : std::nullopt;
-    if (savedState && savedState->routingState.schemaVersion == 0) {
+    if (startupVersionState &&
+        startupVersionState->routingState.schemaVersion == 0) {
       stateManager_.markDirty();
       broadcastMessage("setDirtyState", true);
       pushLogMessage("<b>[Upgrade]</b> Save once to add chair/layer data to "
@@ -1672,9 +1683,11 @@ void MainComponent::initPluginsAndStrips() {
     }
   }
 
-  restoreStartupBusRouting();
+  restoreStartupBusRouting(startupVersionState ? &*startupVersionState : nullptr);
 
   pushMixerState(false);
+
+  releaseStartupPluginBatchBarrier();
 
   projectRestoreReady_ = true;
   if (pendingDoricoProject_) {
@@ -1694,7 +1707,9 @@ void MainComponent::initPluginsAndStrips() {
 
   // Wait for the WebView to signal it's ready before dismissing splash
   addInitMessage("Preparing interface...");
-  logStartupPhase("initPluginsAndStrips (startup complete, plugins queued)");
+  logStartupPhase("initPluginsAndStrips (startup complete, " +
+                  juce::String(startupPluginBatch_ ? startupPluginBatch_->total : 0) +
+                  " plugins queued)");
 }
 
 bool MainComponent::saveConfig(const std::optional<std::string> &newBranchName) {
@@ -1993,46 +2008,161 @@ void MainComponent::setupGroupBusAudioCallbacks(GroupBus &bus) {
   });
 }
 
-void MainComponent::restoreStripPlugin(MixerStrip &strip, int pluginUid,
-                                       const juce::MemoryBlock &state) {
+void MainComponent::noteStartupPluginSettled(
+    const std::shared_ptr<StartupPluginBatch> &batch, bool countedResult,
+    bool success) {
+  if (!batch || !batch->active)
+    return;
+  if (countedResult) {
+    if (success)
+      ++batch->succeeded;
+    else
+      ++batch->failed;
+  }
+  if (--batch->pending > 0) {
+    // Throttle intermediate progress pushes during bulk startup plugin loads
+    // to at most once every 250ms, and defer scheduleStateRebuild() until all
+    // slots settle.
+    const uint32_t nowMs = juce::Time::getMillisecondCounter();
+    if (!batch->uiPushScheduled &&
+        (batch->lastUiPushMs == 0 || nowMs - batch->lastUiPushMs >= 250)) {
+      batch->uiPushScheduled = true;
+      batch->lastUiPushMs = nowMs;
+      safeCallAsync([this, batch]() {
+        batch->uiPushScheduled = false;
+        if (batch->active)
+          pushMixerState(false);
+      });
+    }
+    return;
+  }
+
+  batch->active = false;
+  if (startupPluginBatch_ == batch)
+    startupPluginBatch_.reset();
+  if (batch->total > 0) {
+    logStartupPhase("All startup plugins settled (" +
+                    juce::String(batch->succeeded) + " loaded, " +
+                    juce::String(batch->failed) + " failed / " +
+                    juce::String(batch->total) + " total)");
+    pushMixerState(false);
+    scheduleStateRebuild();
+  }
+}
+
+void MainComponent::releaseStartupPluginBatchBarrier() {
+  if (!startupPluginBatch_ || !startupPluginBatch_->active)
+    return;
+  auto batch = startupPluginBatch_;
+  if (--batch->pending == 0) {
+    batch->active = false;
+    startupPluginBatch_.reset();
+    if (batch->total > 0) {
+      logStartupPhase("All startup plugins settled (" +
+                      juce::String(batch->succeeded) + " loaded, " +
+                      juce::String(batch->failed) + " failed / " +
+                      juce::String(batch->total) + " total)");
+      pushMixerState(false);
+      scheduleStateRebuild();
+    }
+  }
+}
+
+void MainComponent::restoreStripPlugin(
+    MixerStrip &strip, int pluginUid, const juce::MemoryBlock &state,
+    const juce::PluginDescription *knownDescription) {
   pluginFingerprints_.erase(strip.id);
   instrumentEditors_.erase(strip.id); // a new instance's editor hasn't been open
   if (pluginUid == 0)
     return;
 
   strip.pluginUid = pluginUid;
-  for (const auto &description :
-       pluginScanner_.getKnownPluginList().getTypes()) {
-    if (description.uniqueId != pluginUid)
-      continue;
+  std::optional<juce::PluginDescription> matchedDescription;
+  if (knownDescription && knownDescription->uniqueId == pluginUid) {
+    matchedDescription = *knownDescription;
+  } else {
+    for (const auto &description :
+         pluginScanner_.getKnownPluginList().getTypes()) {
+      if (description.uniqueId == pluginUid) {
+        matchedDescription = description;
+        break;
+      }
+    }
+  }
 
+  if (matchedDescription) {
     const auto stripId = strip.id;
     juce::Component::SafePointer<MainComponent> safeThis(this);
-    strip.loadPlugin(description, mixer_.getFormatManager(),
-                     [safeThis, stripId, pluginUid, state](bool success) {
-                       if (safeThis == nullptr)
-                         return;
-                       auto *currentStrip = safeThis->mixer_.getStrip(stripId);
-                       if (currentStrip == nullptr)
-                         return;
+    std::shared_ptr<StartupPluginBatch> batch =
+        (startupPluginBatch_ && startupPluginBatch_->active)
+            ? startupPluginBatch_
+            : nullptr;
 
-                       if (success) {
-                         (void)currentStrip
-                             ->consumePluginChangeNotification();
-                         (void)currentStrip
-                             ->consumePluginExplicitEditNotification();
-                         (void)currentStrip
-                             ->consumePluginNonParameterStateChangeNotification();
-                         safeThis->pluginFingerprints_[stripId] = {
-                             currentStrip->pluginUid,
-                             currentStrip->pluginParameterFingerprint()};
-                         safeThis->pluginStateSettleUntilMs_[stripId] =
-                             juce::Time::getMillisecondCounter() +
-                             kPluginStateSettleMs;
-                       }
-                       safeThis->pushMixerState(false);
-                       safeThis->scheduleStateRebuild();
-                     }, state);
+    // RAII ticket ensures superseded/cancelled loads still release the startup
+    // batch barrier if HostedPluginSlot drops the callback.
+    struct BatchTicket {
+      juce::Component::SafePointer<MainComponent> owner;
+      std::shared_ptr<StartupPluginBatch> batch;
+      bool settled = false;
+      void finish(bool countedResult, bool success) {
+        if (settled || !batch)
+          return;
+        settled = true;
+        if (owner != nullptr)
+          owner->noteStartupPluginSettled(batch, countedResult, success);
+      }
+      ~BatchTicket() {
+        if (settled || !batch)
+          return;
+        settled = true;
+        if (auto *mm = juce::MessageManager::getInstanceWithoutCreating();
+            mm && mm->isThisTheMessageThread()) {
+          if (owner != nullptr)
+            owner->noteStartupPluginSettled(batch, false, false);
+        } else if (mm) {
+          juce::MessageManager::callAsync([o = owner, b = batch]() {
+            if (o != nullptr)
+              o->noteStartupPluginSettled(b, false, false);
+          });
+        }
+      }
+    };
+    std::shared_ptr<BatchTicket> ticket;
+    if (batch) {
+      ++batch->total;
+      ++batch->pending;
+      ticket = std::make_shared<BatchTicket>();
+      ticket->owner = safeThis;
+      ticket->batch = batch;
+    }
+
+    strip.loadPlugin(
+        *matchedDescription, mixer_.getFormatManager(),
+        [safeThis, stripId, pluginUid, state, ticket](bool success) {
+          if (safeThis == nullptr)
+            return;
+          auto *currentStrip = safeThis->mixer_.getStrip(stripId);
+          if (currentStrip != nullptr && success) {
+            (void)currentStrip->consumePluginChangeNotification();
+            (void)currentStrip->consumePluginExplicitEditNotification();
+            (void)currentStrip
+                ->consumePluginNonParameterStateChangeNotification();
+            safeThis->pluginFingerprints_[stripId] = {
+                currentStrip->pluginUid,
+                currentStrip->pluginParameterFingerprint()};
+            safeThis->pluginStateSettleUntilMs_[stripId] =
+                juce::Time::getMillisecondCounter() + kPluginStateSettleMs;
+          }
+          if (ticket && ticket->batch && ticket->batch->active) {
+            ticket->finish(true, success);
+            return;
+          }
+          if (currentStrip != nullptr) {
+            safeThis->pushMixerState(false);
+            safeThis->scheduleStateRebuild();
+          }
+        },
+        state);
     return;
   }
 
@@ -2264,6 +2394,15 @@ void MainComponent::loadStripsFromDB() {
     }
   }
 
+  std::unordered_map<int, juce::PluginDescription> pluginsByUid;
+  for (const auto &description :
+       pluginScanner_.getKnownPluginList().getTypes())
+    pluginsByUid.emplace(description.uniqueId, description);
+
+  std::map<std::pair<std::string, juce::String>,
+           std::shared_ptr<ExpressionMapData>>
+      parsedExpressionMaps;
+
   mixer_.clear();
   auto rows = db_.loadAllStrips();
   for (auto &row : rows) {
@@ -2282,23 +2421,29 @@ void MainComponent::loadStripsFromDB() {
       // Wire up plugin change listener for dirty detection
       setupStripPluginSlot(*strip);
 
-      // Restore expression map
+      // Restore expression map (deduplicate XML parsing across strips that
+      // share the same expression map snapshot).
       if (!row.expressionMapEntityID.empty()) {
-        if (row.expressionMapSourceXml.isEmpty())
-          ensureExpressionMapIndexLoaded();
-        auto data = xmapLibrary_.loadPersisted(row.expressionMapEntityID,
-                                               row.expressionMapSourceXml);
-        if (data) {
-          const auto mapName = data->name;
+        const auto cacheKey =
+            std::make_pair(row.expressionMapEntityID, row.expressionMapSourceXml);
+        auto it = parsedExpressionMaps.find(cacheKey);
+        if (it == parsedExpressionMaps.end()) {
+          if (row.expressionMapSourceXml.isEmpty())
+            ensureExpressionMapIndexLoaded();
+          auto parsed = xmapLibrary_.loadPersisted(row.expressionMapEntityID,
+                                                   row.expressionMapSourceXml);
+          it = parsedExpressionMaps.emplace(cacheKey, std::move(parsed)).first;
+        }
+        if (it->second) {
           strip->setExpressionMapAssignment(
-              {std::move(data), row.expressionMapPath,
-               row.expressionMapSourceXml});
-          std::cerr << "[loadDB] Restored xmap '" << mapName
-                    << "' for strip " << strip->id << std::endl;
+              {it->second, row.expressionMapPath, row.expressionMapSourceXml});
         }
       }
 
-      restoreStripPlugin(*strip, row.pluginUid, row.pluginState);
+      const auto pluginIt = pluginsByUid.find(row.pluginUid);
+      restoreStripPlugin(*strip, row.pluginUid, row.pluginState,
+                         pluginIt != pluginsByUid.end() ? &pluginIt->second
+                                                        : nullptr);
       restoreStripAudio(*strip, row.audio, false);
 
       // Restore Lua plugins, from their saved copies when the row has them
@@ -2417,17 +2562,24 @@ void MainComponent::restoreStripAudio(MixerStrip &strip,
                     publishWhenLoaded);
 }
 
-void MainComponent::restoreStartupBusRouting() {
+void MainComponent::restoreStartupBusRouting(
+    const versioning::FiddleState *preloadedState) {
   // Layers come back from the session database, but audio buses and chair
   // routing are saved only in versions. Take them from the version Fiddle
   // starts on. Dorico reconnecting to that same version doesn't restore it
   // again (restoreDoricoProject), so without this they would be missing.
-  if (!versionStore_ || currentVersionId_.empty())
-    return;
-  const auto version = versionStore_->getVersion(currentVersionId_);
-  const auto state = version ? versionStore_->getState(version->stateHash) : std::nullopt;
-  if (!state)
-    return;
+  std::optional<versioning::FiddleState> loadedState;
+  const versioning::FiddleState *state = preloadedState;
+  if (!state) {
+    if (!versionStore_ || currentVersionId_.empty())
+      return;
+    const auto version = versionStore_->getVersion(currentVersionId_);
+    loadedState =
+        version ? versionStore_->getState(version->stateHash) : std::nullopt;
+    if (!loadedState)
+      return;
+    state = &*loadedState;
+  }
   const auto result = projectRestoreService().restoreBusRouting(*state);
   if (!result.accepted) {
     pushLogMessage("<b>[Restore]</b> Could not restore audio buses: " + juce::String(result.error), true);
@@ -2492,6 +2644,12 @@ void MainComponent::reportInexactChairRouting(const std::vector<std::string> &ch
 }
 
 bool MainComponent::applyVersionState(const versioning::FiddleState &state) {
+  // Superseding startup plugin loads with a project/version restore cancels
+  // the startup progress batch so ProjectRestoreService owns completion.
+  if (startupPluginBatch_) {
+    startupPluginBatch_->active = false;
+    startupPluginBatch_.reset();
+  }
   const auto result = projectRestoreService().restore(state);
   if (!result.accepted) {
     // A failed pre-chair restore may still have added maps; they are
@@ -3000,7 +3158,7 @@ void MainComponent::pushMixerState(bool markDirty) {
     if (!wasDirty)
       pushConfigStatus();
   }
-  auto state = juce::JSON::fromString(mixer_.toJson());
+  auto state = mixer_.toVar();
   std::set<std::string> outOfDateLayerIds;
   if (auto *repository = db_.getLibraryRoutingRepository()) {
     const auto ids = repository->outOfDateLayerIds();
@@ -6469,7 +6627,8 @@ void MainComponent::layerLibrarySetupSettled(const juce::String &stripId) {
 bool MainComponent::instantiateLayer(const LayerRow &layer,
                                      const ChairRow &chair,
                                      const LibraryPatchRow *patch,
-                                     const juce::String &libraryName) {
+                                     const juce::String &libraryName,
+                                     LayerMapCache *cache) {
   MixerStrip *strip = mixer_.getStrip(juce::String(layer.id));
   const bool isNew = strip == nullptr;
   if (isNew) {
@@ -6506,14 +6665,40 @@ bool MainComponent::instantiateLayer(const LayerRow &layer,
 
   const auto currentPercussionMapId =
       strip->percussionMap ? strip->percussionMap->entityId : std::string{};
-  if (currentPercussionMapId != layer.percussionMapId || strip->percussionPlayAs != layer.percussionPlayAs)
+  if (currentPercussionMapId != layer.percussionMapId || strip->percussionPlayAs != layer.percussionPlayAs) {
+    PercussionMapAssignment assignment;
+    if (cache) {
+      auto it = cache->percussionMaps.find(layer.percussionMapId);
+      if (it == cache->percussionMaps.end())
+        it = cache->percussionMaps
+                 .emplace(layer.percussionMapId,
+                          loadPercussionMap(layer.percussionMapId))
+                 .first;
+      assignment = it->second;
+    } else {
+      assignment = loadPercussionMap(layer.percussionMapId);
+    }
     strip->setPercussionMapAssignment(
-        keepingPlayAs(loadPercussionMap(layer.percussionMapId), layer.percussionPlayAs));
+        keepingPlayAs(std::move(assignment), layer.percussionPlayAs));
+  }
 
   const auto currentMapId =
       strip->expressionMap ? strip->expressionMap->entityID : std::string{};
-  if (currentMapId != layer.expressionMapId)
-    strip->setExpressionMapAssignment(loadStoredExpressionMap(layer.expressionMapId));
+  if (currentMapId != layer.expressionMapId) {
+    ExpressionMapAssignment assignment;
+    if (cache) {
+      auto it = cache->expressionMaps.find(layer.expressionMapId);
+      if (it == cache->expressionMaps.end())
+        it = cache->expressionMaps
+                 .emplace(layer.expressionMapId,
+                          loadStoredExpressionMap(layer.expressionMapId))
+                 .first;
+      assignment = it->second;
+    } else {
+      assignment = loadStoredExpressionMap(layer.expressionMapId);
+    }
+    strip->setExpressionMapAssignment(std::move(assignment));
+  }
 
   if (isNew || strip->pluginUid != layer.pluginUid) {
     if (layer.pluginUid == 0) {
@@ -6523,7 +6708,13 @@ bool MainComponent::instantiateLayer(const LayerRow &layer,
       juce::MemoryBlock pluginState;
       if (!layer.pluginState.empty())
         pluginState.append(layer.pluginState.data(), layer.pluginState.size());
-      restoreStripPlugin(*strip, layer.pluginUid, pluginState);
+      const juce::PluginDescription *knownDesc = nullptr;
+      if (cache) {
+        if (const auto it = cache->pluginsByUid.find(layer.pluginUid);
+            it != cache->pluginsByUid.end())
+          knownDesc = &it->second;
+      }
+      restoreStripPlugin(*strip, layer.pluginUid, pluginState, knownDesc);
     }
   }
   return true;
@@ -6539,9 +6730,14 @@ void MainComponent::syncMixerToLayers() {
   for (const auto &library : db_.listLibraries())
     libraryNames[library.id.toStdString()] = library.name;
 
+  // Fetch all layers once and group by chairId instead of issuing N+1 queries.
+  const auto allLayers = repository->listLayers();
   std::set<std::string> desiredLayerIds;
-  for (const auto &layer : repository->listLayers())
+  std::map<std::string, std::vector<const LayerRow *>> layersByChair;
+  for (const auto &layer : allLayers) {
     desiredLayerIds.insert(layer.id);
+    layersByChair[layer.chairId].push_back(&layer);
+  }
 
   std::vector<juce::String> obsoleteStripIds;
   for (auto *strip : mixer_.getAllStrips()) {
@@ -6551,14 +6747,30 @@ void MainComponent::syncMixerToLayers() {
   for (const auto &stripId : obsoleteStripIds)
     mixer_.removeStrip(stripId);
 
+  LayerMapCache cache;
+  for (const auto &description :
+       pluginScanner_.getKnownPluginList().getTypes())
+    cache.pluginsByUid.emplace(description.uniqueId, description);
+  std::map<std::string, std::optional<LibraryPatchRow>> patchCache;
+
   for (const auto &chair : chairs) {
-    for (const auto &layer : repository->listLayers(chair.id)) {
-      const auto patch = repository->getPatch(layer.patchId);
-      const auto libraryName = !layer.libraryName.empty()
-                                   ? juce::String(layer.libraryName)
+    const auto chairLayersIt = layersByChair.find(chair.id);
+    if (chairLayersIt == layersByChair.end())
+      continue;
+    for (const LayerRow *layer : chairLayersIt->second) {
+      auto patchIt = patchCache.find(layer->patchId);
+      if (patchIt == patchCache.end())
+        patchIt = patchCache
+                      .emplace(layer->patchId,
+                               repository->getPatch(layer->patchId))
+                      .first;
+      const auto &patch = patchIt->second;
+      const auto libraryName = !layer->libraryName.empty()
+                                   ? juce::String(layer->libraryName)
                                    : patch ? libraryNames[patch->libraryId]
                                            : juce::String("Missing library");
-      instantiateLayer(layer, chair, patch ? &*patch : nullptr, libraryName);
+      instantiateLayer(*layer, chair, patch ? &*patch : nullptr, libraryName,
+                       &cache);
     }
   }
 }

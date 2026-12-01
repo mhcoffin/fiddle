@@ -467,9 +467,15 @@ private:
   void chairEditChanged(bool success);
   void pushLayerCatalog();
   void syncMixerToLayers();
+  struct LayerMapCache {
+    std::map<std::string, PercussionMapAssignment> percussionMaps;
+    std::map<std::string, ExpressionMapAssignment> expressionMaps;
+    std::unordered_map<int, juce::PluginDescription> pluginsByUid;
+  };
   bool instantiateLayer(const LayerRow &layer, const ChairRow &chair,
                         const LibraryPatchRow *patch,
-                        const juce::String &libraryName);
+                        const juce::String &libraryName,
+                        LayerMapCache *cache = nullptr);
   /// Apply only the library-owned portion of a saved layer row to its live
   /// mixer strip, leaving routing and mixer controls unchanged.
   bool refreshLayersFromPatch(const LibraryPatchRow &patch, const std::vector<LayerRow> &layers);
@@ -557,7 +563,8 @@ private:
   /// Restore a versioned mixer snapshot and its plug-in state.
   bool applyVersionState(const versioning::FiddleState &state);
   ProjectRestoreService &projectRestoreService();
-  void restoreStartupBusRouting();
+  void restoreStartupBusRouting(
+      const versioning::FiddleState *preloadedState = nullptr);
   void reportInexactChairRouting(const std::vector<std::string> &chairs);
 
   /// Load one stored version. Dorico may select an older version and still
@@ -614,8 +621,23 @@ private:
   void setupGroupBusAudioCallbacks(GroupBus &bus);
 
   /// Restore an instrument or retain an explicit missing-slot placeholder.
-  void restoreStripPlugin(MixerStrip &strip, int pluginUid,
-                          const juce::MemoryBlock &state);
+  void restoreStripPlugin(
+      MixerStrip &strip, int pluginUid, const juce::MemoryBlock &state,
+      const juce::PluginDescription *knownDescription = nullptr);
+
+  struct StartupPluginBatch {
+    int total = 0;
+    int pending = 0;
+    int succeeded = 0;
+    int failed = 0;
+    bool active = false;
+    uint32_t lastUiPushMs = 0;
+    bool uiPushScheduled = false;
+  };
+  std::shared_ptr<StartupPluginBatch> startupPluginBatch_;
+  void noteStartupPluginSettled(const std::shared_ptr<StartupPluginBatch> &batch,
+                                bool countedResult, bool success);
+  void releaseStartupPluginBatchBarrier();
 
   /// Counter for throttling plugin state polls (20ms timer × 100 = 2s).
   int pluginPollCounter_ = 0;

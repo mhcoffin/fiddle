@@ -107,13 +107,15 @@ public:
   void loadPlugin(const juce::PluginDescription &description,
                   juce::AudioPluginFormatManager &formatManager,
                   double sampleRate, int blockSize,
-                  LoadCompletion onComplete = nullptr);
+                  LoadCompletion onComplete = nullptr,
+                  bool skipInitialStateCapture = false);
 
   /// Installs an already-created processor. This is also the seam used by
   /// deterministic tests and the isolated effect host.
   bool installProcessor(const juce::PluginDescription &description,
                         std::unique_ptr<juce::AudioProcessor> processor,
-                        double sampleRate, int blockSize, juce::String &error);
+                        double sampleRate, int blockSize, juce::String &error,
+                        bool captureInitialState = true);
 
   void markMissing(const juce::PluginDescription &description,
                    const juce::MemoryBlock &state, const juce::String &error);
@@ -133,7 +135,7 @@ public:
 
   [[nodiscard]] juce::MemoryBlock cachedState() const;
   bool captureState(juce::MemoryBlock &destination) const;
-  bool applyState(const void *data, int sizeInBytes);
+  bool applyState(const void *data, int sizeInBytes, bool refreshCache = true);
 
   struct ProgramState {
     int index = -1;

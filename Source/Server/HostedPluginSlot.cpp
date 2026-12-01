@@ -96,7 +96,8 @@ bool HostedPluginSlot::hasProcessor() const noexcept {
 void HostedPluginSlot::loadPlugin(const juce::PluginDescription &description,
                                   juce::AudioPluginFormatManager &formatManager,
                                   double sampleRate, int blockSize,
-                                  LoadCompletion onComplete) {
+                                  LoadCompletion onComplete,
+                                  bool skipInitialStateCapture) {
   const auto generation = ++loadGeneration_;
   const std::weak_ptr<std::atomic<bool>> weakAlive = alive_;
   status_ = HostedPluginStatus::loading;
@@ -105,7 +106,7 @@ void HostedPluginSlot::loadPlugin(const juce::PluginDescription &description,
   formatManager.createPluginInstanceAsync(
       description, sampleRate, blockSize,
       [this, description, sampleRate, blockSize, generation, weakAlive,
-       onComplete = std::move(onComplete)](
+       skipInitialStateCapture, onComplete = std::move(onComplete)](
           std::unique_ptr<juce::AudioPluginInstance> instance,
           const juce::String &creationError) mutable {
         const auto alive = weakAlive.lock();
@@ -136,7 +137,7 @@ void HostedPluginSlot::loadPlugin(const juce::PluginDescription &description,
         const bool requestedBypass = isBypassed();
         const bool installed =
             installProcessor(actualDescription, std::move(instance), sampleRate,
-                             blockSize, error);
+                             blockSize, error, !skipInitialStateCapture);
         setBypassed(requestedBypass);
         if (onComplete)
           onComplete(installed, error);
@@ -146,7 +147,7 @@ void HostedPluginSlot::loadPlugin(const juce::PluginDescription &description,
 bool HostedPluginSlot::installProcessor(
     const juce::PluginDescription &description,
     std::unique_ptr<juce::AudioProcessor> processor, double sampleRate,
-    int blockSize, juce::String &error) {
+    int blockSize, juce::String &error, bool captureInitialState) {
   ++loadGeneration_;
   error.clear();
   const bool replacingActiveProcessor = hasProcessor();
@@ -206,7 +207,8 @@ bool HostedPluginSlot::installProcessor(
   explicitEditNotificationPending_.store(false, std::memory_order_relaxed);
   nonParameterStateChangePending_.store(false, std::memory_order_relaxed);
   publishRuntime(std::move(runtime));
-  refreshStateCache();
+  if (captureInitialState)
+    refreshStateCache();
   return true;
 }
 
@@ -328,12 +330,16 @@ bool HostedPluginSlot::captureState(juce::MemoryBlock &destination) const {
   return true;
 }
 
-bool HostedPluginSlot::applyState(const void *data, int sizeInBytes) {
+bool HostedPluginSlot::applyState(const void *data, int sizeInBytes,
+                                  bool refreshCache) {
   AudioProcessingGate::Control control;
   if (!messageThreadProcessor_ || data == nullptr || sizeInBytes <= 0)
     return false;
   messageThreadProcessor_->setStateInformation(data, sizeInBytes);
-  refreshStateCache();
+  if (refreshCache)
+    refreshStateCache();
+  else
+    cachedState_.replaceAll(data, static_cast<size_t>(sizeInBytes));
   return true;
 }
 

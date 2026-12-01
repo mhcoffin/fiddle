@@ -48,6 +48,7 @@ bool LibraryPatchPreviewHost::open(
   }
   seedState(patchId, description.uniqueId, std::move(initialBytes));
 
+  const bool hasInitialState = !initialState.isEmpty();
   previewPtr->slot.loadPlugin(
       description, formatManager_, 44100.0, 512,
       [previewPtr, title, initialState,
@@ -56,7 +57,8 @@ bool LibraryPatchPreviewHost::open(
         if (success) {
           if (!initialState.isEmpty())
             previewPtr->slot.applyState(initialState.getData(),
-                                        static_cast<int>(initialState.getSize()));
+                                        static_cast<int>(initialState.getSize()),
+                                        false);
           // Loading and state restoration establish the clean editor baseline.
           static_cast<void>(previewPtr->slot.consumeChangeNotification());
           static_cast<void>(
@@ -67,7 +69,8 @@ bool LibraryPatchPreviewHost::open(
         }
         if (completion)
           completion(success, error);
-      });
+      },
+      hasInitialState);
   return true;
 }
 
