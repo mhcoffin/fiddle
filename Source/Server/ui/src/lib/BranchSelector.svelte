@@ -24,23 +24,46 @@
         }
     }
 
+    function afterPaint(fn) {
+        let done = false;
+        const run = () => {
+            if (done) return;
+            done = true;
+            fn();
+        };
+        // Race double-rAF against a fallback timer so hidden/occluded windows
+        // (e.g. switched AeroSpace workspace or bridge-driven clicks) never stall.
+        const fallback = setTimeout(run, 100);
+        if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() =>
+                requestAnimationFrame(() => {
+                    clearTimeout(fallback);
+                    run();
+                }),
+            );
+        }
+    }
+
     function handleCheckout(branch) {
         console.log(
             `[BranchSelector] Requesting checkout for branch: ${branch.name} (${branch.id})`,
         );
-        onCheckout(branch.id);
         isDropdownOpen = false;
+        showNewBranchInput = false;
+        const branchId = branch.id;
+        afterPaint(() => onCheckout(branchId));
     }
 
     function handleCreateBranch(e) {
         if (e.key === "Enter" && newBranchName.trim().length > 0) {
+            const name = newBranchName.trim();
             console.log(
-                `[BranchSelector] Requesting create branch: ${newBranchName.trim()}`,
+                `[BranchSelector] Requesting create branch: ${name}`,
             );
-            onCreateBranch(newBranchName.trim());
             newBranchName = "";
             showNewBranchInput = false;
             isDropdownOpen = false;
+            afterPaint(() => onCreateBranch(name));
         } else if (e.key === "Escape") {
             showNewBranchInput = false;
         }

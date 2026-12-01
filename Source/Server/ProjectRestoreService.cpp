@@ -693,8 +693,13 @@ ProjectRestoreService::restore(const versioning::FiddleState &state) {
 
   mixer_.retireDetached(std::move(previous));
   mixer_.refreshAudioRouting();
-  if (!session->instrumentQueue.empty())
-    Session::pumpNextInstrument(session);
+  if (!session->instrumentQueue.empty()) {
+    // Let the caller push the updated mixer state (with loading spinners) and
+    // WKWebView paint a frame before the first blocking VST3 instantiation runs.
+    juce::Timer::callAfterDelay(30, [session] {
+      Session::pumpNextInstrument(session);
+    });
+  }
   Session::complete(session);
   return {true,
           topology || convertLegacy,
