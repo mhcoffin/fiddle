@@ -4,6 +4,7 @@
 #include "LegacyStripConversion.h"
 #include "ChairBusMigration.h"
 
+#include <deque>
 #include <map>
 #include <set>
 #include <utility>
@@ -58,11 +59,24 @@ LegacyLayerRouting legacyRoutingOf(const versioning::StripBlob &blob) {
 } // namespace
 
 struct ProjectRestoreService::Session {
+  struct QueuedInstrumentLoad {
+    MixerStrip *strip = nullptr;
+    juce::String stripId;
+    int pluginUid = 0;
+    juce::PluginDescription description;
+    juce::MemoryBlock state;
+    uint64_t expectedLoadGeneration = 0;
+  };
+
   bool cancelled = false;
   bool finished = false;
+  bool instrumentLoadInFlight = false;
   int pending = 1; // Construction barrier, including synchronous failures.
+  uint32_t lastProgressMs = 0;
+  bool progressScheduled = false;
   MixerModel *mixer = nullptr;
   Callbacks callbacks;
+  std::deque<QueuedInstrumentLoad> instrumentQueue;
 
   static void complete(const std::shared_ptr<Session> &session) {
     if (session->cancelled || --session->pending != 0)
@@ -75,6 +89,108 @@ struct ProjectRestoreService::Session {
       if (session->callbacks.finished)
         session->callbacks.finished();
     });
+  }
+
+  static void notifyProgressThrottled(const std::shared_ptr<Session> &session) {
+    if (session->cancelled || !session->callbacks.progress ||
+        session->progressScheduled)
+      return;
+    const auto now = juce::Time::getMillisecondCounter();
+    if (session->lastProgressMs != 0 &&
+        static_cast<uint32_t>(now - session->lastProgressMs) < 250)
+      return;
+    session->progressScheduled = true;
+    juce::MessageManager::callAsync([session] {
+      session->progressScheduled = false;
+      if (session->cancelled || session->finished ||
+          !session->callbacks.progress)
+        return;
+      session->lastProgressMs = juce::Time::getMillisecondCounter();
+      session->callbacks.progress();
+    });
+  }
+
+  static void pumpNextInstrument(const std::shared_ptr<Session> &session) {
+    if (session->cancelled || session->instrumentLoadInFlight)
+      return;
+
+    while (!session->instrumentQueue.empty()) {
+      auto req = std::move(session->instrumentQueue.front());
+      session->instrumentQueue.pop_front();
+      auto *current = session->mixer->getStrip(req.stripId);
+      if (current == nullptr || current != req.strip ||
+          current->pluginLoadGeneration() != req.expectedLoadGeneration) {
+        Session::complete(session);
+        continue;
+      }
+
+      session->instrumentLoadInFlight = true;
+
+      struct InstrumentTicket {
+        std::shared_ptr<Session> session;
+        bool settled = false;
+        void finishOnMessageThread() {
+          if (std::exchange(settled, true))
+            return;
+          session->instrumentLoadInFlight = false;
+          Session::complete(session);
+          if (!session->cancelled && !session->instrumentQueue.empty()) {
+            Session::notifyProgressThrottled(session);
+            juce::Timer::callAfterDelay(16, [s = session]() {
+              Session::pumpNextInstrument(s);
+            });
+          }
+        }
+        ~InstrumentTicket() {
+          if (settled)
+            return;
+          if (auto *mm = juce::MessageManager::getInstanceWithoutCreating();
+              mm && mm->isThisTheMessageThread()) {
+            finishOnMessageThread();
+          } else if (mm) {
+            settled = true;
+            juce::MessageManager::callAsync([s = session]() {
+              s->instrumentLoadInFlight = false;
+              Session::complete(s);
+              if (!s->cancelled && !s->instrumentQueue.empty()) {
+                Session::notifyProgressThrottled(s);
+                juce::Timer::callAfterDelay(16, [s]() {
+                  Session::pumpNextInstrument(s);
+                });
+              }
+            });
+          }
+        }
+      };
+
+      auto ticket = std::make_shared<InstrumentTicket>();
+      ticket->session = session;
+      const auto id = req.stripId;
+      const auto uid = req.pluginUid;
+      auto bytes = req.state;
+
+      current->loadPlugin(
+          req.description, session->mixer->getFormatManager(),
+          [session, current, id, uid, bytes = std::move(bytes),
+           ticket](bool success) {
+            if (!session->cancelled && session->mixer->getStrip(id) == current) {
+              if (success) {
+                (void)current->consumePluginChangeNotification();
+                (void)current->consumePluginExplicitEditNotification();
+                (void)current
+                    ->consumePluginNonParameterStateChangeNotification();
+                if (session->callbacks.instrumentReady)
+                  session->callbacks.instrumentReady(*current);
+              } else {
+                current->markPluginMissing(uid, bytes,
+                                           "Plug-in could not be instantiated");
+              }
+            }
+            ticket->finishOnMessageThread();
+          },
+          req.state);
+      return;
+    }
   }
 
   static auto completion(const std::shared_ptr<Session> &session) {
@@ -200,94 +316,35 @@ ProjectRestoreService::restore(const versioning::FiddleState &state) {
     return {false, false, "Could not restore chair/layer topology"};
 
   auto session = beginSession();
-  mixer_.clear();
+  auto previous = mixer_.detachAllKeepAlive();
   // Also invalidate session verification when restoring an identical registry.
   if (mixer_.onBridgeMapsChanged)
     mixer_.onBridgeMapsChanged(state.globalState.projectSettings.bridgeMapsJson);
   mixer_.setProjectSettings(state.globalState.projectSettings);
-  mixer_.masterAudio().clear(false);
 
   auto restoreRack = [&](StripAudioEngine &engine, const std::vector<uint8_t> &bytes) {
     restoreAudioRack(engine, bytes, session);
   };
-  restoreBuses(state, chairSends, session);
+  restoreBuses(state, chairSends, session, &previous);
 
-  // Versions saved before chair buses kept outputs and sends on each layer.
-  // Gather them per chair; they move to the chair bus once all layers exist.
-  std::map<juce::String, std::vector<LegacyLayerRouting>> legacyRouting;
-  std::map<juce::String, juce::String> chairNames;
-  auto restoreStrip = [&](std::unique_ptr<MixerStrip> strip,
-                          const versioning::StripBlob &blob) {
-    auto *current = strip.get();
-    const auto id = strip->id;
-    strip->setActive(blob.active);
-    strip->setMuted(blob.muted);
-    strip->setSoloed(blob.soloed);
-    strip->setGainDb(blob.gainDb);
-    strip->pluginUid = blob.pluginUid;
-    const auto key = MixerModel::chairBusKey(*strip);
-    legacyRouting[key].push_back(legacyRoutingOf(blob));
-    if (!chairNames.count(key))
-      chairNames[key] = strip->layerName.isNotEmpty() ? strip->layerName : strip->library;
-    mixer_.insertStripAt(std::move(strip), mixer_.size());
-    if (callbacks_.stripCreated)
-      callbacks_.stripCreated(*current);
-    if (!blob.expressionMapEntityId.empty() && callbacks_.loadMap) {
-      const auto sourceXml = juce::String::fromUTF8(
-          blob.expressionMapSourceXml.data(),
-          static_cast<int>(blob.expressionMapSourceXml.size()));
-      auto map = callbacks_.loadMap(blob.expressionMapEntityId, sourceXml);
-      if (map)
-        current->setExpressionMapAssignment(
-            {std::move(map),
-             juce::String::fromUTF8(blob.expressionMapPath.c_str()),
-             sourceXml});
-    }
-    if (auto map = compilePercussionMap(juce::String::fromUTF8(blob.percussionMapSourceXml.c_str())))
-      current->setPercussionMapAssignment(
-          keepingPlayAs({std::move(map), juce::String::fromUTF8(blob.percussionMapSourceXml.c_str())},
-                        blob.percussionPlayAs));
-    current->setPluginMidiChannel(blob.pluginMidiChannel);
-    for (std::size_t i = 0; i < blob.luaPluginFileNames.size(); ++i) {
-      const auto &name = blob.luaPluginFileNames[i];
-      const auto path = callbacks_.resolveLua ? callbacks_.resolveLua(name) : "";
-      // The version's own copy of the script when it has one, so an edited
-      // or missing file doesn't change how it plays (docs/lua-scripts.md).
-      // Otherwise an unloaded placeholder keeps the ordered reference, so a
-      // later save cannot silently erase project intent.
-      current->addLuaPlugin(restoreLuaPlugin(
-          name, savedLuaSource(blob.luaPluginSources, blob.luaPluginFileNames, i), path,
-          savedLuaSource(blob.luaPluginStates, blob.luaPluginFileNames, i)));
-    }
-    restoreRack(current->audioEngine(), blob.audioInsertState);
-    if (blob.pluginUid == 0)
-      return;
-    const juce::MemoryBlock bytes(blob.pluginState.data(), blob.pluginState.size());
-    const auto description = callbacks_.findInstrument
-                                 ? callbacks_.findInstrument(blob.pluginUid)
-                                 : std::nullopt;
-    if (!description) {
-      current->markPluginMissing(blob.pluginUid, bytes, "Plug-in is not present in the scanned catalog");
-      return;
-    }
-    auto done = Session::completion(session);
-    current->loadPlugin(*description, mixer_.getFormatManager(),
-                        [session, current, id, uid = blob.pluginUid, bytes, done](bool success) {
-      if (!session->cancelled && session->mixer->getStrip(id) == current) {
-        if (success) {
-          (void)current->consumePluginChangeNotification();
-          (void)current->consumePluginExplicitEditNotification();
-          (void)current->consumePluginNonParameterStateChangeNotification();
-          if (session->callbacks.instrumentReady)
-            session->callbacks.instrumentReady(*current);
-        } else {
-          current->markPluginMissing(uid, bytes, "Plug-in could not be instantiated");
-        }
-      }
-      done(success, {});
-    }, bytes);
+  struct TargetStripSpec {
+    juce::String id;
+    juce::String chairId;
+    juce::String instrumentEntityId;
+    juce::String patchId;
+    juce::String libraryId;
+    juce::String layerName;
+    juce::String library;
+    juce::String family;
+    bool missingPatchReference = false;
+    bool isSolo = true;
+    int inputPort = -1;
+    int inputChannel = -1;
+    const versioning::StripBlob *blob = nullptr;
+    int matchedPrevIndex = -1;
   };
-
+  std::vector<TargetStripSpec> specs;
+  std::map<juce::String, juce::String> chairNames;
   if (topology || convertLegacy) {
     for (const auto &saved : state.routingState.layers)
       layerHashes.emplace(saved.id, saved.stripHash);
@@ -296,40 +353,323 @@ ProjectRestoreService::restore(const versioning::FiddleState &state) {
       chairNames[juce::String(chair.id)] = juce::String(chair.name);
       for (const auto &layer : repository_->listLayers(chair.id)) {
         const auto patch = repository_->getPatch(layer.patchId);
-        auto strip = std::make_unique<MixerStrip>();
-        strip->id = layer.id;
-        strip->chairId = chair.id;
-        strip->setInstrumentEntityId(chair.instrumentEntityId);
-        strip->patchId = layer.patchId;
-        strip->libraryId = layer.libraryId;
-        strip->layerName = !layer.patchName.empty() ? layer.patchName
+        TargetStripSpec spec;
+        spec.id = layer.id;
+        spec.chairId = chair.id;
+        spec.instrumentEntityId = chair.instrumentEntityId;
+        spec.patchId = layer.patchId;
+        spec.libraryId = layer.libraryId;
+        spec.layerName = !layer.patchName.empty() ? layer.patchName
                             : patch ? patch->name : "Missing catalog patch";
-        strip->library = !layer.libraryName.empty() ? layer.libraryName
+        spec.library = !layer.libraryName.empty() ? layer.libraryName
             : patch ? versions_.getStorage().getLibraryName(patch->libraryId).value_or("Missing library")
                     : "Missing library";
-        strip->missingPatchReference = !patch;
-        strip->family = chair.family;
-        strip->isSolo = chair.role == DoricoRole::solo;
-        strip->setInputAssignment(chair.flatIndex / 16, chair.flatIndex % 16);
-        restoreStrip(std::move(strip), blobs.at(layerHashes.at(layer.id)));
+        spec.missingPatchReference = !patch;
+        spec.family = chair.family;
+        spec.isSolo = chair.role == DoricoRole::solo;
+        spec.inputPort = chair.flatIndex / 16;
+        spec.inputChannel = chair.flatIndex % 16;
+        spec.blob = &blobs.at(layerHashes.at(layer.id));
+        specs.push_back(std::move(spec));
       }
     }
   } else {
     for (const auto &hash : state.stripHashes) {
       const auto &blob = blobs.at(hash);
-      auto strip = std::make_unique<MixerStrip>();
-      strip->library = blob.library;
-      strip->family = blob.family;
-      strip->isSolo = blob.isSolo;
-      strip->setInputAssignment(blob.inputPort, blob.inputChannel);
-      restoreStrip(std::move(strip), blob);
+      TargetStripSpec spec;
+      spec.library = blob.library;
+      spec.family = blob.family;
+      spec.isSolo = blob.isSolo;
+      spec.inputPort = blob.inputPort;
+      spec.inputChannel = blob.inputChannel;
+      spec.blob = &blob;
+      specs.push_back(std::move(spec));
     }
+  }
+
+  // Match target strips against live detached strips to avoid unloading and
+  // re-instantiating unchanged VST3 instruments or insert racks.
+  std::vector<bool> claimedPrev(previous.strips.size(), false);
+  auto canReuseInstrument = [](const MixerStrip &existing,
+                               const versioning::StripBlob &blob) {
+    if (blob.pluginUid == 0)
+      return false;
+    if (existing.pluginStatus() != HostedPluginStatus::loaded ||
+        !existing.hasPlugin() || existing.pluginUid != blob.pluginUid)
+      return false;
+    // Never leak non-empty state into a target strip saved with empty state.
+    if (blob.pluginState.empty() && !existing.cachedPluginState().isEmpty())
+      return false;
+    return true;
+  };
+  auto stateMatches = [](const MixerStrip &existing,
+                         const versioning::StripBlob &blob) {
+    const auto cached = existing.cachedPluginState();
+    return cached.getSize() == blob.pluginState.size() &&
+           (blob.pluginState.empty() ||
+            std::memcmp(cached.getData(), blob.pluginState.data(),
+                        blob.pluginState.size()) == 0);
+  };
+
+  // Pass 1: exact strip ID + reusable instrument (keeps instrument & inserts).
+  for (auto &spec : specs) {
+    if (spec.id.isEmpty())
+      continue;
+    for (std::size_t i = 0; i < previous.strips.size(); ++i) {
+      if (!claimedPrev[i] && previous.strips[i]->id == spec.id &&
+          canReuseInstrument(*previous.strips[i], *spec.blob)) {
+        claimedPrev[i] = true;
+        spec.matchedPrevIndex = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  // Pass 2: unclaimed target needing an instrument matched to an unclaimed live
+  // strip with the same pluginUid (preferring byte-identical state).
+  for (auto &spec : specs) {
+    if (spec.matchedPrevIndex >= 0 || spec.blob->pluginUid == 0)
+      continue;
+    int fallback = -1;
+    for (std::size_t i = 0; i < previous.strips.size(); ++i) {
+      if (claimedPrev[i] || !canReuseInstrument(*previous.strips[i], *spec.blob))
+        continue;
+      if (stateMatches(*previous.strips[i], *spec.blob)) {
+        fallback = static_cast<int>(i);
+        break;
+      }
+      if (fallback < 0)
+        fallback = static_cast<int>(i);
+    }
+    if (fallback >= 0) {
+      claimedPrev[static_cast<std::size_t>(fallback)] = true;
+      spec.matchedPrevIndex = fallback;
+    }
+  }
+  // Pass 3: remaining exact strip ID matches (reuses strip insert FX even if
+  // the instrument changed or became empty).
+  for (auto &spec : specs) {
+    if (spec.matchedPrevIndex >= 0 || spec.id.isEmpty())
+      continue;
+    for (std::size_t i = 0; i < previous.strips.size(); ++i) {
+      if (!claimedPrev[i] && previous.strips[i]->id == spec.id) {
+        claimedPrev[i] = true;
+        spec.matchedPrevIndex = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+
+  // Deduplicate expression-map and percussion-map XML parsing across strips.
+  std::map<std::pair<std::string, juce::String>, std::shared_ptr<ExpressionMapData>>
+      loadedExpressionMaps;
+  std::map<juce::String, std::shared_ptr<const PercussionMap>>
+      loadedPercussionMaps;
+
+  int instrumentsReusedUnchanged = 0;
+  int instrumentsReusedStateApplied = 0;
+  int instrumentsLoadedFresh = 0;
+
+  // Snapshot visited-editor flags before any stripCreated callback mutates
+  // MainComponent::instrumentEditors_ during cross-ID strip reuse.
+  std::vector<bool> prevEditorVisited(previous.strips.size(), false);
+  for (std::size_t i = 0; i < previous.strips.size(); ++i) {
+    if (!previous.strips[i])
+      continue;
+    prevEditorVisited[i] =
+        previous.strips[i]->isEditorVisible() ||
+        (callbacks_.wasInstrumentEditorVisited &&
+         callbacks_.wasInstrumentEditorVisited(previous.strips[i]->id));
+  }
+
+  // Versions saved before chair buses kept outputs and sends on each layer.
+  // Gather them per chair; they move to the chair bus once all layers exist.
+  std::map<juce::String, std::vector<LegacyLayerRouting>> legacyRouting;
+  for (const auto &spec : specs) {
+    const auto &blob = *spec.blob;
+    const bool reused = spec.matchedPrevIndex >= 0;
+    std::shared_ptr<MixerStrip> strip =
+        reused ? std::move(previous.strips[static_cast<std::size_t>(
+                     spec.matchedPrevIndex)])
+               : std::make_shared<MixerStrip>();
+    auto *current = strip.get();
+
+    const juce::String oldId = reused ? current->id : juce::String{};
+    const juce::String targetId =
+        spec.id.isNotEmpty()
+            ? spec.id
+            : (oldId.isNotEmpty() ? oldId : juce::Uuid().toString());
+    const bool sameId = reused && oldId == targetId;
+    const bool editorVisited =
+        reused && prevEditorVisited[static_cast<std::size_t>(
+                      spec.matchedPrevIndex)];
+
+    if (reused) {
+      current->allNotesOff();
+      current->clearAnnotations();
+      if (!sameId) {
+        current->closeEditor();
+        current->audioEngine().closeEditors();
+      }
+    }
+
+    current->id = targetId;
+    current->chairId = spec.chairId;
+    current->setInstrumentEntityId(spec.instrumentEntityId);
+    current->patchId = spec.patchId;
+    current->libraryId = spec.libraryId;
+    current->layerName = spec.layerName;
+    current->library = spec.library;
+    current->missingPatchReference = spec.missingPatchReference;
+    current->family = spec.family;
+    current->isSolo = spec.isSolo;
+    current->setInputAssignment(spec.inputPort, spec.inputChannel);
+    current->setActive(blob.active);
+    current->setMuted(blob.muted);
+    current->setSoloed(blob.soloed);
+    current->setGainDb(blob.gainDb);
+
+    const auto key = MixerModel::chairBusKey(*current);
+    legacyRouting[key].push_back(legacyRoutingOf(blob));
+    if (!chairNames.count(key))
+      chairNames[key] = current->layerName.isNotEmpty() ? current->layerName
+                                                        : current->library;
+
+    mixer_.insertStripAt(std::move(strip), mixer_.size());
+    if (reused)
+      current->allNotesOff();
+    if (callbacks_.stripCreated)
+      callbacks_.stripCreated(*current);
+
+    if (!blob.expressionMapEntityId.empty() && callbacks_.loadMap) {
+      const auto sourceXml = juce::String::fromUTF8(
+          blob.expressionMapSourceXml.data(),
+          static_cast<int>(blob.expressionMapSourceXml.size()));
+      const auto sourcePath =
+          juce::String::fromUTF8(blob.expressionMapPath.c_str());
+      const bool alreadyAssigned =
+          reused && current->expressionMap &&
+          current->expressionMap->entityID == blob.expressionMapEntityId &&
+          current->expressionMapPath == sourcePath &&
+          current->expressionMapSourceXml == sourceXml;
+      if (!alreadyAssigned) {
+        const auto cacheKey =
+            std::make_pair(blob.expressionMapEntityId, sourceXml);
+        auto it = loadedExpressionMaps.find(cacheKey);
+        if (it == loadedExpressionMaps.end()) {
+          it = loadedExpressionMaps
+                   .emplace(cacheKey, callbacks_.loadMap(
+                                          blob.expressionMapEntityId, sourceXml))
+                   .first;
+        }
+        if (it->second)
+          current->setExpressionMapAssignment(
+              {it->second, sourcePath, sourceXml});
+        else if (reused)
+          current->setExpressionMapAssignment({nullptr, {}, {}});
+      }
+    } else if (reused && current->expressionMap) {
+      current->setExpressionMapAssignment({nullptr, {}, {}});
+    }
+
+    if (!blob.percussionMapSourceXml.empty()) {
+      const auto sourceXml =
+          juce::String::fromUTF8(blob.percussionMapSourceXml.c_str());
+      const bool alreadyAssigned =
+          reused && current->percussionMap &&
+          current->percussionMapSourceXml == sourceXml &&
+          current->percussionPlayAs == blob.percussionPlayAs;
+      if (!alreadyAssigned) {
+        auto it = loadedPercussionMaps.find(sourceXml);
+        if (it == loadedPercussionMaps.end())
+          it = loadedPercussionMaps
+                   .emplace(sourceXml, compilePercussionMap(sourceXml))
+                   .first;
+        if (it->second)
+          current->setPercussionMapAssignment(
+              keepingPlayAs({it->second, sourceXml}, blob.percussionPlayAs));
+        else if (reused)
+          current->setPercussionMapAssignment({});
+      }
+    } else if (reused && current->percussionMap) {
+      current->setPercussionMapAssignment({});
+    }
+
+    current->setPluginMidiChannel(blob.pluginMidiChannel);
+
+    std::vector<std::shared_ptr<LuaPlugin>> luaChain;
+    luaChain.reserve(blob.luaPluginFileNames.size());
+    for (std::size_t i = 0; i < blob.luaPluginFileNames.size(); ++i) {
+      const auto &name = blob.luaPluginFileNames[i];
+      const auto path = callbacks_.resolveLua ? callbacks_.resolveLua(name) : "";
+      // The version's own copy of the script when it has one, so an edited
+      // or missing file doesn't change how it plays (docs/lua-scripts.md).
+      // Otherwise an unloaded placeholder keeps the ordered reference, so a
+      // later save cannot silently erase project intent.
+      luaChain.push_back(restoreLuaPlugin(
+          name, savedLuaSource(blob.luaPluginSources, blob.luaPluginFileNames, i),
+          path, savedLuaSource(blob.luaPluginStates, blob.luaPluginFileNames, i)));
+    }
+    current->setLuaPlugins(std::move(luaChain));
+
+    restoreRack(current->audioEngine(), blob.audioInsertState);
+
+    if (blob.pluginUid == 0) {
+      if (reused)
+        current->unloadPlugin();
+      current->pluginUid = 0;
+      continue;
+    }
+
+    const juce::MemoryBlock bytes(blob.pluginState.data(),
+                                  blob.pluginState.size());
+    if (reused && canReuseInstrument(*current, blob)) {
+      current->setPluginBypassed(false);
+      if (!editorVisited && stateMatches(*current, blob)) {
+        (void)current->consumePluginChangeNotification();
+        (void)current->consumePluginExplicitEditNotification();
+        (void)current->consumePluginNonParameterStateChangeNotification();
+        if (callbacks_.instrumentReady)
+          callbacks_.instrumentReady(*current);
+        ++instrumentsReusedUnchanged;
+        continue;
+      }
+      if (!bytes.isEmpty() &&
+          current->applyPluginState(bytes.getData(),
+                                    static_cast<int>(bytes.getSize()), false)) {
+        (void)current->consumePluginChangeNotification();
+        (void)current->consumePluginExplicitEditNotification();
+        (void)current->consumePluginNonParameterStateChangeNotification();
+        if (callbacks_.instrumentReady)
+          callbacks_.instrumentReady(*current);
+        ++instrumentsReusedStateApplied;
+        continue;
+      }
+    }
+
+    if (reused)
+      current->unloadPlugin();
+    current->pluginUid = blob.pluginUid;
+    const auto description = callbacks_.findInstrument
+                                 ? callbacks_.findInstrument(blob.pluginUid)
+                                 : std::nullopt;
+    if (!description) {
+      current->markPluginMissing(
+          blob.pluginUid, bytes, "Plug-in is not present in the scanned catalog");
+      continue;
+    }
+    current->markPluginLoading(*description, bytes);
+    ++session->pending;
+    session->instrumentQueue.push_back(
+        {current, targetId, blob.pluginUid, *description, bytes,
+         current->pluginLoadGeneration()});
+    ++instrumentsLoadedFresh;
   }
 
   auto inexactChairRouting = migrateLegacyRouting(legacyRouting, chairSends, chairNames);
 
-  auto &master = mixer_.masterAudio();
-  master.setGainDb(state.globalState.masterGainDb, false);
+  MasterAudioSnapshot masterSnapshot;
+  masterSnapshot.gainDb = state.globalState.masterGainDb;
+  masterSnapshot.inserts.reserve(state.globalState.masterInserts.size());
   for (const auto &saved : state.globalState.masterInserts) {
     MasterInsertSnapshot insert;
     insert.slotId = saved.slotId;
@@ -343,15 +683,27 @@ ProjectRestoreService::restore(const versioning::FiddleState &state) {
     insert.description.numInputChannels = saved.numInputChannels;
     insert.description.numOutputChannels = saved.numOutputChannels;
     insert.bypassed = saved.bypassed;
-    insert.pluginState = juce::MemoryBlock(saved.pluginState.data(), saved.pluginState.size());
-    auto done = Session::completion(session);
-    if (!master.insert(insert, master.insertCount(), mixer_.getFormatManager(), done, false))
-      done(false, "Insert rejected");
+    insert.pluginState =
+        juce::MemoryBlock(saved.pluginState.data(), saved.pluginState.size());
+    masterSnapshot.inserts.push_back(std::move(insert));
   }
+  mixer_.masterAudio().reconcile(
+      masterSnapshot, mixer_.getFormatManager(),
+      [&session] { return Session::completion(session); }, false);
+
+  mixer_.retireDetached(std::move(previous));
   mixer_.refreshAudioRouting();
+  if (!session->instrumentQueue.empty())
+    Session::pumpNextInstrument(session);
   Session::complete(session);
-  return {true, topology || convertLegacy, {}, std::move(generatedLibraries),
-          std::move(inexactChairRouting)};
+  return {true,
+          topology || convertLegacy,
+          {},
+          std::move(generatedLibraries),
+          std::move(inexactChairRouting),
+          instrumentsReusedUnchanged,
+          instrumentsReusedStateApplied,
+          instrumentsLoadedFresh};
 }
 
 std::shared_ptr<ProjectRestoreService::Session> ProjectRestoreService::beginSession() {
@@ -367,29 +719,45 @@ std::shared_ptr<ProjectRestoreService::Session> ProjectRestoreService::beginSess
 void ProjectRestoreService::restoreAudioRack(StripAudioEngine &engine,
                                              const std::vector<uint8_t> &bytes,
                                              const std::shared_ptr<Session> &session) {
-  if (bytes.empty())
-    return;
-  const auto snapshot = deserializeStripAudioSnapshot(bytes.data(), bytes.size());
-  engine.setBalance(snapshot.balance);
-  auto insertRack = [&](const auto &rack, StripInsertPosition position) {
-    for (int i = 0; i < static_cast<int>(rack.size()); ++i) {
-      auto done = Session::completion(session);
-      if (!engine.insert(rack[static_cast<size_t>(i)], position, i,
-                         mixer_.getFormatManager(), done, false))
-        done(false, "Insert rejected");
-    }
-  };
-  insertRack(snapshot.preFaderInserts, StripInsertPosition::preFader);
-  insertRack(snapshot.postFaderInserts, StripInsertPosition::postFader);
+  const auto snapshot =
+      bytes.empty() ? StripAudioSnapshot{}
+                    : deserializeStripAudioSnapshot(bytes.data(), bytes.size());
+  engine.reconcile(
+      snapshot, mixer_.getFormatManager(),
+      [&session] { return Session::completion(session); }, false);
 }
 
 void ProjectRestoreService::restoreBuses(
     const versioning::FiddleState &state,
     const std::map<std::string, std::vector<AudioSend>> &chairSends,
-    const std::shared_ptr<Session> &session) {
+    const std::shared_ptr<Session> &session,
+    MixerModel::DetachedState *previous) {
+  auto takeGroupBus = [&](const juce::String &id) -> std::shared_ptr<GroupBus> {
+    if (!previous)
+      return nullptr;
+    for (auto &bus : previous->groupBuses) {
+      if (bus && bus->id == id)
+        return std::move(bus);
+    }
+    return nullptr;
+  };
+  auto takeChairBus = [&](const juce::String &chairKey) -> std::shared_ptr<GroupBus> {
+    if (!previous)
+      return nullptr;
+    const auto busId = MixerModel::chairBusId(chairKey);
+    for (auto &bus : previous->chairBuses) {
+      if (bus && bus->id == busId)
+        return std::move(bus);
+    }
+    return nullptr;
+  };
+
   for (const auto &saved : state.globalState.groupBuses) {
-    auto bus = std::make_unique<GroupBus>();
-    bus->id = saved.id;
+    auto bus = takeGroupBus(saved.id);
+    if (!bus) {
+      bus = std::make_shared<GroupBus>();
+      bus->id = saved.id;
+    }
     bus->name = saved.name;
     bus->setGainDb(saved.gainDb);
     bus->setMuted(saved.muted);
@@ -402,7 +770,14 @@ void ProjectRestoreService::restoreBuses(
   }
 
   for (const auto &saved : state.globalState.chairBuses) {
-    auto *chair = mixer_.ensureChairBus(juce::String(saved.chairId));
+    GroupBus *chair = nullptr;
+    if (auto reused = takeChairBus(juce::String(saved.chairId))) {
+      chair = mixer_.insertChairBus(std::move(reused));
+      if (chair && callbacks_.busCreated)
+        callbacks_.busCreated(*chair);
+    } else {
+      chair = mixer_.ensureChairBus(juce::String(saved.chairId));
+    }
     chair->setGainDb(saved.gainDb);
     chair->setMuted(saved.muted);
     chair->setSoloed(saved.soloed);

@@ -234,6 +234,19 @@ void MixerStrip::addLuaPlugin(std::shared_ptr<LuaPlugin> plugin) {
   }
 }
 
+void MixerStrip::setLuaPlugins(std::vector<std::shared_ptr<LuaPlugin>> plugins) {
+  auto lock = lockMidiState();
+  luaPlugins.clear();
+  luaPlugins.reserve(plugins.size());
+  for (auto &plugin : plugins) {
+    if (plugin) {
+      seedForLayer(*plugin, id);
+      luaPlugins.push_back(std::move(plugin));
+    }
+  }
+  rebuildAnnotatorChain();
+}
+
 void MixerStrip::removeLuaPlugin(size_t index) {
   auto lock = lockMidiState();
   if (index < luaPlugins.size()) {
@@ -802,6 +815,13 @@ void MixerStrip::showEditor() {
       onEditorVisibilityChanged();
   });
   if (onEditorVisibilityChanged)
+    onEditorVisibilityChanged();
+}
+
+void MixerStrip::closeEditor() {
+  const bool wasVisible = isEditorVisible();
+  instrumentSlot_.closeEditor();
+  if (wasVisible && onEditorVisibilityChanged)
     onEditorVisibilityChanged();
 }
 

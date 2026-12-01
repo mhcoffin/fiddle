@@ -545,6 +545,213 @@ void StripAudioEngine::clear(bool notify) {
   notifyChanged(notify);
 }
 
+namespace {
+bool sameInsertPluginIdentity(const juce::PluginDescription &a,
+                              const juce::PluginDescription &b) {
+  if (a.uniqueId != b.uniqueId || a.pluginFormatName != b.pluginFormatName)
+    return false;
+  if (a.fileOrIdentifier.isNotEmpty() && b.fileOrIdentifier.isNotEmpty() &&
+      a.fileOrIdentifier != b.fileOrIdentifier)
+    return false;
+  return true;
+}
+} // namespace
+
+void StripAudioEngine::reconcile(
+    const StripAudioSnapshot &snapshot,
+    juce::AudioPluginFormatManager &formatManager,
+    const std::function<LoadCompletion()> &makeCompletion, bool notify) {
+  setBalance(snapshot.balance);
+
+  if (preFaderInserts_.empty() && postFaderInserts_.empty() &&
+      snapshot.preFaderInserts.empty() && snapshot.postFaderInserts.empty()) {
+    notifyChanged(notify);
+    return;
+  }
+
+  std::vector<std::shared_ptr<Entry>> pool;
+  pool.reserve(preFaderInserts_.size() + postFaderInserts_.size());
+  for (auto &entry : preFaderInserts_)
+    pool.push_back(std::move(entry));
+  for (auto &entry : postFaderInserts_)
+    pool.push_back(std::move(entry));
+  preFaderInserts_.clear();
+  postFaderInserts_.clear();
+
+  struct TargetSlot {
+    StripInsertPosition position;
+    const AudioInsertSnapshot *snapshot = nullptr;
+    int matchedPoolIndex = -1;
+  };
+  std::vector<TargetSlot> targets;
+  targets.reserve(snapshot.preFaderInserts.size() +
+                  snapshot.postFaderInserts.size());
+  for (const auto &s : snapshot.preFaderInserts)
+    targets.push_back({StripInsertPosition::preFader, &s, -1});
+  for (const auto &s : snapshot.postFaderInserts)
+    targets.push_back({StripInsertPosition::postFader, &s, -1});
+
+  std::vector<bool> claimed(pool.size(), false);
+  auto canReuse = [](const Entry &entry, const AudioInsertSnapshot &target) {
+    if (!entry.hosted || entry.hosted->status() != HostedPluginStatus::loaded ||
+        !entry.hosted->hasProcessor())
+      return false;
+    if (!sameInsertPluginIdentity(entry.description, target.description))
+      return false;
+    // Do not leak non-empty state into a target that saved empty default state.
+    if (target.pluginState.isEmpty() && !entry.hosted->cachedState().isEmpty())
+      return false;
+    return true;
+  };
+
+  // Pass 1: exact slotId match.
+  for (auto &target : targets) {
+    for (std::size_t i = 0; i < pool.size(); ++i) {
+      if (!claimed[i] && pool[i]->id == target.snapshot->slotId &&
+          canReuse(*pool[i], *target.snapshot)) {
+        claimed[i] = true;
+        target.matchedPoolIndex = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  // Pass 2: cross-slot match on same plugin identity (preferring identical state).
+  for (auto &target : targets) {
+    if (target.matchedPoolIndex >= 0)
+      continue;
+    int fallback = -1;
+    for (std::size_t i = 0; i < pool.size(); ++i) {
+      if (claimed[i] || !canReuse(*pool[i], *target.snapshot))
+        continue;
+      if (pool[i]->hosted->cachedState() == target.snapshot->pluginState) {
+        fallback = static_cast<int>(i);
+        break;
+      }
+      if (fallback < 0)
+        fallback = static_cast<int>(i);
+    }
+    if (fallback >= 0) {
+      claimed[static_cast<std::size_t>(fallback)] = true;
+      target.matchedPoolIndex = fallback;
+    }
+  }
+
+  struct PendingLoad {
+    std::shared_ptr<Entry> entry;
+    AudioInsertSnapshot snapshot;
+    LoadCompletion completion;
+  };
+  std::vector<PendingLoad> pendingLoads;
+
+  for (const auto &target : targets) {
+    const auto &snap = *target.snapshot;
+    if (snap.slotId.isEmpty() || find(snap.slotId))
+      continue;
+
+    if (target.matchedPoolIndex >= 0) {
+      auto reused = pool[static_cast<std::size_t>(target.matchedPoolIndex)];
+      const bool editorVisited =
+          reused->editor.seen || editorVisible_(*reused->hosted);
+      const auto existingState = reused->hosted->cachedState();
+      if (reused->id != snap.slotId) {
+        reused->hosted->closeEditor();
+        reused->id = snap.slotId;
+        reused->hosted->setId({snap.slotId});
+      }
+      bool stateOk = true;
+      if (!snap.pluginState.isEmpty() &&
+          (editorVisited || existingState != snap.pluginState)) {
+        stateOk = reused->hosted->applyState(
+            snap.pluginState.getData(),
+            static_cast<int>(snap.pluginState.getSize()), false);
+      }
+      if (stateOk) {
+        reused->editor = {};
+        reused->pendingState = snap.pluginState;
+        reused->description = snap.description;
+        reused->requestedBypassed = snap.bypassed;
+        reused->hosted->setBypassed(snap.bypassed);
+        (void)reused->hosted->consumeChangeNotification();
+        (void)reused->hosted->consumeExplicitEditNotification();
+        (void)reused->hosted->consumeNonParameterStateChangeNotification();
+        reused->parameterFingerprint = reused->hosted->parameterFingerprint();
+        rack(target.position).push_back(std::move(reused));
+        continue;
+      }
+      reused->hosted->closeEditor();
+      reused->hosted->unload();
+    }
+
+    const auto compatibility = PluginCompatibility::fromDescription(
+        snap.description, PluginSlotRole::effect);
+    if (!compatibility.compatible) {
+      if (makeCompletion) {
+        auto done = makeCompletion();
+        if (done)
+          done(false, compatibility.reason);
+      }
+      continue;
+    }
+
+    auto entry = std::make_shared<Entry>();
+    entry->pendingState = snap.pluginState;
+    entry->requestedBypassed = snap.bypassed;
+    entry->id = snap.slotId;
+    entry->description = snap.description;
+    entry->hosted = std::make_shared<HostedPluginSlot>(PluginSlotRole::effect);
+    entry->hosted->setId({snap.slotId});
+    entry->hosted->setBypassed(snap.bypassed);
+    rack(target.position).push_back(entry);
+    pendingLoads.push_back(
+        {std::move(entry), snap, makeCompletion ? makeCompletion() : nullptr});
+  }
+
+  for (std::size_t i = 0; i < pool.size(); ++i) {
+    if (!claimed[i] && pool[i]) {
+      pool[i]->hosted->closeEditor();
+      pool[i]->hosted->unload();
+    }
+  }
+
+  rebuildGraph();
+  notifyChanged(notify);
+
+  const std::weak_ptr<std::atomic<bool>> weakAlive = alive_;
+  for (auto &load : pendingLoads) {
+    const bool hasInitialState = !load.snapshot.pluginState.isEmpty();
+    auto entry = std::move(load.entry);
+    auto state = std::move(load.snapshot.pluginState);
+    auto completion = std::move(load.completion);
+    entry->hosted->loadPlugin(
+        load.snapshot.description, formatManager, sampleRate_, blockSize_,
+        [this, weakAlive, entry, state = std::move(state),
+         completion = std::move(completion),
+         notify](bool success, const juce::String &error) mutable {
+          const auto alive = weakAlive.lock();
+          if (!alive || !alive->load(std::memory_order_acquire))
+            return;
+          if (success) {
+            if (!state.isEmpty())
+              entry->hosted->applyState(state.getData(),
+                                        static_cast<int>(state.getSize()),
+                                        false);
+            entry->hosted->setBypassed(entry->requestedBypassed);
+          } else {
+            entry->hosted->markMissing(entry->description, state, error);
+            entry->hosted->setBypassed(entry->requestedBypassed);
+          }
+          entry->parameterFingerprint = entry->hosted->parameterFingerprint();
+          if (find(entry->id) == entry) {
+            rebuildGraph();
+            notifyChanged(notify);
+          }
+          if (completion)
+            completion(success, error);
+        },
+        hasInitialState);
+  }
+}
+
 bool StripAudioEngine::move(const juce::String &slotId,
                             StripInsertPosition newPosition, int newIndex,
                             bool notify) {

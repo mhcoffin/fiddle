@@ -359,6 +359,193 @@ void MasterAudioEngine::clear(bool notify) {
   notifyChanged(notify);
 }
 
+namespace {
+bool sameMasterInsertPluginIdentity(const juce::PluginDescription &a,
+                                    const juce::PluginDescription &b) {
+  if (a.uniqueId != b.uniqueId || a.pluginFormatName != b.pluginFormatName)
+    return false;
+  if (a.fileOrIdentifier.isNotEmpty() && b.fileOrIdentifier.isNotEmpty() &&
+      a.fileOrIdentifier != b.fileOrIdentifier)
+    return false;
+  return true;
+}
+} // namespace
+
+void MasterAudioEngine::reconcile(
+    const MasterAudioSnapshot &snapshot,
+    juce::AudioPluginFormatManager &formatManager,
+    const std::function<LoadCompletion()> &makeCompletion, bool notify) {
+  setGainDb(snapshot.gainDb, false);
+
+  if (inserts_.empty() && snapshot.inserts.empty()) {
+    notifyChanged(notify);
+    return;
+  }
+
+  std::vector<std::shared_ptr<Entry>> pool;
+  pool.swap(inserts_);
+
+  std::vector<int> matchedPoolIndex(snapshot.inserts.size(), -1);
+  std::vector<bool> claimed(pool.size(), false);
+  auto canReuse = [](const Entry &entry, const MasterInsertSnapshot &target) {
+    if (!entry.hosted || entry.hosted->status() != HostedPluginStatus::loaded ||
+        !entry.hosted->hasProcessor())
+      return false;
+    if (!sameMasterInsertPluginIdentity(entry.description, target.description))
+      return false;
+    if (target.pluginState.isEmpty() && !entry.hosted->cachedState().isEmpty())
+      return false;
+    return true;
+  };
+
+  // Pass 1: exact slotId match.
+  for (std::size_t t = 0; t < snapshot.inserts.size(); ++t) {
+    for (std::size_t i = 0; i < pool.size(); ++i) {
+      if (!claimed[i] && pool[i]->id == snapshot.inserts[t].slotId &&
+          canReuse(*pool[i], snapshot.inserts[t])) {
+        claimed[i] = true;
+        matchedPoolIndex[t] = static_cast<int>(i);
+        break;
+      }
+    }
+  }
+  // Pass 2: cross-slot match on same plugin identity (preferring identical state).
+  for (std::size_t t = 0; t < snapshot.inserts.size(); ++t) {
+    if (matchedPoolIndex[t] >= 0)
+      continue;
+    int fallback = -1;
+    for (std::size_t i = 0; i < pool.size(); ++i) {
+      if (claimed[i] || !canReuse(*pool[i], snapshot.inserts[t]))
+        continue;
+      if (pool[i]->hosted->cachedState() == snapshot.inserts[t].pluginState) {
+        fallback = static_cast<int>(i);
+        break;
+      }
+      if (fallback < 0)
+        fallback = static_cast<int>(i);
+    }
+    if (fallback >= 0) {
+      claimed[static_cast<std::size_t>(fallback)] = true;
+      matchedPoolIndex[t] = fallback;
+    }
+  }
+
+  struct PendingLoad {
+    std::shared_ptr<Entry> entry;
+    MasterInsertSnapshot snapshot;
+    LoadCompletion completion;
+  };
+  std::vector<PendingLoad> pendingLoads;
+
+  for (std::size_t t = 0; t < snapshot.inserts.size(); ++t) {
+    const auto &snap = snapshot.inserts[t];
+    if (snap.slotId.isEmpty() || find(snap.slotId))
+      continue;
+
+    if (matchedPoolIndex[t] >= 0) {
+      auto reused = pool[static_cast<std::size_t>(matchedPoolIndex[t])];
+      const bool editorVisited =
+          reused->editor.seen || editorVisible_(*reused->hosted);
+      const auto existingState = reused->hosted->cachedState();
+      if (reused->id != snap.slotId) {
+        reused->hosted->closeEditor();
+        reused->id = snap.slotId;
+        reused->hosted->setId({snap.slotId});
+      }
+      bool stateOk = true;
+      if (!snap.pluginState.isEmpty() &&
+          (editorVisited || existingState != snap.pluginState)) {
+        stateOk = reused->hosted->applyState(
+            snap.pluginState.getData(),
+            static_cast<int>(snap.pluginState.getSize()), false);
+      }
+      if (stateOk) {
+        reused->editor = {};
+        reused->pendingState = snap.pluginState;
+        reused->description = snap.description;
+        reused->requestedBypassed = snap.bypassed;
+        reused->hosted->setBypassed(snap.bypassed);
+        (void)reused->hosted->consumeChangeNotification();
+        (void)reused->hosted->consumeExplicitEditNotification();
+        (void)reused->hosted->consumeNonParameterStateChangeNotification();
+        reused->parameterFingerprint = reused->hosted->parameterFingerprint();
+        inserts_.push_back(std::move(reused));
+        continue;
+      }
+      reused->hosted->closeEditor();
+      reused->hosted->unload();
+    }
+
+    const auto compatibility = PluginCompatibility::fromDescription(
+        snap.description, PluginSlotRole::effect);
+    if (!compatibility.compatible) {
+      if (makeCompletion) {
+        auto done = makeCompletion();
+        if (done)
+          done(false, compatibility.reason);
+      }
+      continue;
+    }
+
+    auto entry = std::make_shared<Entry>();
+    entry->pendingState = snap.pluginState;
+    entry->requestedBypassed = snap.bypassed;
+    entry->id = snap.slotId;
+    entry->description = snap.description;
+    entry->hosted = std::make_shared<HostedPluginSlot>(PluginSlotRole::effect);
+    entry->hosted->setId({snap.slotId});
+    entry->hosted->setBypassed(snap.bypassed);
+    inserts_.push_back(entry);
+    pendingLoads.push_back(
+        {std::move(entry), snap, makeCompletion ? makeCompletion() : nullptr});
+  }
+
+  for (std::size_t i = 0; i < pool.size(); ++i) {
+    if (!claimed[i] && pool[i]) {
+      pool[i]->hosted->closeEditor();
+      pool[i]->hosted->unload();
+    }
+  }
+
+  rebuildGraph();
+  notifyChanged(notify);
+
+  const std::weak_ptr<std::atomic<bool>> weakAlive = alive_;
+  for (auto &load : pendingLoads) {
+    const bool hasInitialState = !load.snapshot.pluginState.isEmpty();
+    auto entry = std::move(load.entry);
+    auto state = std::move(load.snapshot.pluginState);
+    auto completion = std::move(load.completion);
+    entry->hosted->loadPlugin(
+        load.snapshot.description, formatManager, sampleRate_, blockSize_,
+        [this, weakAlive, entry, state = std::move(state),
+         completion = std::move(completion),
+         notify](bool success, const juce::String &error) mutable {
+          const auto alive = weakAlive.lock();
+          if (!alive || !alive->load(std::memory_order_acquire))
+            return;
+          if (success) {
+            if (!state.isEmpty())
+              entry->hosted->applyState(state.getData(),
+                                        static_cast<int>(state.getSize()),
+                                        false);
+            entry->hosted->setBypassed(entry->requestedBypassed);
+          } else {
+            entry->hosted->markMissing(entry->description, state, error);
+            entry->hosted->setBypassed(entry->requestedBypassed);
+          }
+          entry->parameterFingerprint = entry->hosted->parameterFingerprint();
+          if (find(entry->id) == entry) {
+            rebuildGraph();
+            notifyChanged(notify);
+          }
+          if (completion)
+            completion(success, error);
+        },
+        hasInitialState);
+  }
+}
+
 bool MasterAudioEngine::move(const juce::String &slotId, int newIndex,
                              bool notify) {
   const int oldIndex = indexOf(slotId);

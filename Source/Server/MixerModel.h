@@ -88,6 +88,17 @@ public:
 
   void clear();
 
+  /// Live strips and buses detached from the audio graph without unloading
+  /// their plug-ins, so a restore can reuse unchanged VST3 instances.
+  struct DetachedState {
+    std::vector<std::shared_ptr<MixerStrip>> strips;
+    std::vector<std::shared_ptr<GroupBus>> groupBuses;
+    std::vector<std::shared_ptr<GroupBus>> chairBuses;
+  };
+  DetachedState detachAllKeepAlive();
+  void retireDetached(DetachedState &&unused);
+  GroupBus *insertChairBus(std::shared_ptr<GroupBus> bus);
+
   /// Add a new empty strip. Returns its ID.
   juce::String addStrip();
 

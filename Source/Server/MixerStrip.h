@@ -215,6 +215,9 @@ struct MixerStrip {
   /// Add a Lua plugin to this strip and rebuild the chain.
   void addLuaPlugin(std::shared_ptr<LuaPlugin> plugin);
 
+  /// Replace all Lua plugins on this strip and rebuild the chain once.
+  void setLuaPlugins(std::vector<std::shared_ptr<LuaPlugin>> plugins);
+
   /// Remove a Lua plugin by index and rebuild the chain.
   void removeLuaPlugin(size_t index);
 
@@ -397,6 +400,7 @@ public:
 
   /// Show the editor window (create if needed).
   void showEditor();
+  void closeEditor();
   void toggleEditor();
   [[nodiscard]] bool isEditorVisible() const noexcept;
   /// Presentation-only callback; must not mark the project dirty.

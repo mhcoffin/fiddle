@@ -22,26 +22,55 @@ MixerModel::~MixerModel() {
 }
 
 void MixerModel::clear() {
-  std::vector<std::shared_ptr<MixerStrip>> localStrips;
-  std::vector<std::shared_ptr<GroupBus>> localBuses;
-  {
-    std::lock_guard<std::mutex> lock(stripsMutex_);
-    localStrips.swap(strips_);
-    localBuses.swap(groupBuses_);
-    for (auto &bus : chairBuses_)
-      localBuses.push_back(std::move(bus));
-    chairBuses_.clear();
-    commitAudioGraph();
-  }
+  retireDetached(detachAllKeepAlive());
+}
 
-  // Transfer to garbage
+MixerModel::DetachedState MixerModel::detachAllKeepAlive() {
+  DetachedState detached;
+  std::lock_guard<std::mutex> lock(stripsMutex_);
+  detached.strips.swap(strips_);
+  detached.groupBuses.swap(groupBuses_);
+  detached.chairBuses.swap(chairBuses_);
+  commitAudioGraph();
+  return detached;
+}
+
+void MixerModel::retireDetached(DetachedState &&unused) {
   std::lock_guard<std::mutex> lock(retiredStripMutex_);
-  for (auto &s : localStrips) {
+  for (auto &s : unused.strips) {
+    if (!s)
+      continue;
+    s->closeEditor();
     s->unloadPlugin();
+    s->audioEngine().closeEditors();
     trashStrips_.emplace_back(std::move(s));
   }
-  for (auto &bus : localBuses)
+  for (auto &bus : unused.groupBuses) {
+    if (!bus)
+      continue;
+    bus->audioEngine().closeEditors();
     trashGroupBuses_.emplace_back(std::move(bus));
+  }
+  for (auto &bus : unused.chairBuses) {
+    if (!bus)
+      continue;
+    bus->audioEngine().closeEditors();
+    trashGroupBuses_.emplace_back(std::move(bus));
+  }
+}
+
+GroupBus *MixerModel::insertChairBus(std::shared_ptr<GroupBus> bus) {
+  if (!bus || !bus->isChairBus())
+    return nullptr;
+  bus->prepareIfNeeded(currentSampleRate_, currentBlockSize_);
+  std::lock_guard<std::mutex> lock(stripsMutex_);
+  for (const auto &existing : chairBuses_)
+    if (existing->id == bus->id)
+      return existing.get();
+  auto *inserted = bus.get();
+  chairBuses_.push_back(std::move(bus));
+  commitAudioGraph();
+  return inserted;
 }
 
 juce::String MixerModel::addStrip() {

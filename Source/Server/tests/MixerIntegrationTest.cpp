@@ -59,8 +59,10 @@ juce::PluginDescription description(bool instrument);
 class SignalProcessor final : public juce::AudioPluginInstance {
 public:
   inline static std::atomic<SignalProcessor *> lastCreated{nullptr};
+  inline static int instancesCreated = 0;
   inline static int programQueries = 0;
   inline static int stateCaptures = 0;
+  inline static int stateRestores = 0;
   inline static std::vector<std::pair<double, int>> preparations;
   bool counting = false;
   std::optional<juce::PluginDescription> requestedDescription;
@@ -80,6 +82,7 @@ public:
         programBaseAmount_(amount), latency_(latency),
         programCount_(std::max(1, programCount)) {
     lastCreated.store(this);
+    ++instancesCreated;
     setLatencySamples(latency);
   }
   const juce::String getName() const override { return "Deterministic signal"; }
@@ -152,6 +155,7 @@ public:
     state.replaceAll(&amount_, sizeof(amount_));
   }
   void setStateInformation(const void *data, int size) override {
+    ++stateRestores;
     if (size == sizeof(amount_))
       std::memcpy(&amount_, data, sizeof(amount_));
   }
@@ -4975,10 +4979,14 @@ void testRestoreRecreatesAudioAfterDatabaseReopen() {
     }
 
     // Reuse stable layer IDs in overlapping restores, with different state.
-    // Deliver the newer loads first, then obsolete callbacks from the old one.
+    // Clear live plug-ins first so both restores must asynchronously instantiate
+    // plug-ins; deliver the newer loads first, then obsolete callbacks from the old one.
+    f.mixer.clear();
+    f.mixer.masterAudio().clear(false);
     factory->defer = true;
     REQUIRE(restore.restore(*saved).accepted);
-    pumpUntil([&] { return factory->pending.size() == 10; });
+    // 7 FX inserts + 1st paced instrument load are in flight (2 more instruments queued).
+    pumpUntil([&] { return factory->pending.size() == 8; });
     auto newer = *saved;
     const auto oldHash = newer.routingState.layers.front().stripHash;
     auto changed = *versions.getStripBlob(oldHash);
@@ -4990,7 +4998,8 @@ void testRestoreRecreatesAudioAfterDatabaseReopen() {
     newer.routingState.layers.front().stripHash = newHash;
     std::replace(newer.stripHashes.begin(), newer.stripHashes.end(), oldHash, newHash);
     REQUIRE(restore.restore(newer).accepted);
-    pumpUntil([&] { return factory->pending.size() == 20; });
+    pumpUntil([&] { return factory->pending.size() == 16; });
+    factory->defer = false;
     std::reverse(factory->pending.begin(), factory->pending.end());
     factory->completeAll();
     pumpUntil([&] { return !restore.isLoading(); });
@@ -5219,6 +5228,8 @@ void testMissingPluginsAndSupersededRestore() {
     REQUIRE(std::abs(sample - 0.2f) < 0.00001f);
 
   factory->missingEffects = false;
+  // Clear live plug-ins so all 3 (1 instrument + 2 effects) must load asynchronously.
+  f.mixer.clear();
   factory->defer = true;
   REQUIRE(restore.restore(saved).accepted);
   pumpUntil([&] { return factory->pending.size() == 3; });
@@ -5230,6 +5241,7 @@ void testMissingPluginsAndSupersededRestore() {
   REQUIRE(finished == 3); // Superseded restore must not publish/persist.
   requireSameAudio(expected, renderPassage(f));
 
+  f.mixer.clear();
   REQUIRE(restore.restore(saved).accepted);
   pumpUntil([&] { return factory->pending.size() == 3; });
   // Removing a loading strip discards its instrument callback. The completion
@@ -5808,6 +5820,170 @@ void testDoricoInstrumentBrowserCacheRoundTrip() {
   REQUIRE(cached.getInstrumentsAsVar().getArray()->size() == 2);
 }
 
+void testBranchSwitchReusesUnchangedPluginsAndAppliesStateInPlace() {
+  Sandbox sandbox;
+  const auto file = sandbox.directory.getChildFile("branch-reuse.sqlite");
+  fiddle::FiddleDatabase db;
+  REQUIRE(db.open(file));
+  auto *repository = db.getLibraryRoutingRepository();
+  fiddle::versioning::VersionStore versions(*db.getVersionStorage());
+  const auto root = versions.initializeEmpty();
+  const auto branch = versions.getVersion(root)->branchId;
+
+  MixerFixture f;
+  f.mixer.getFormatManager().addFormat(std::make_unique<TestPluginFormat>());
+  std::vector<juce::String> ids;
+  std::vector<SignalProcessor *> procs;
+  for (int i = 1; i <= 3; ++i) {
+    ids.push_back(f.instrument(0.1f * i, i));
+    procs.push_back(SignalProcessor::lastCreated.load());
+    fiddle::ChairRow chair;
+    chair.id = "chair-" + std::to_string(i);
+    chair.instrumentEntityId = "test.violin";
+    chair.name = "Violin " + std::to_string(i);
+    chair.family = "strings";
+    chair.ordinal = i;
+    chair.displayOrder = i;
+    chair.flatIndex = i;
+    REQUIRE(repository->upsertChair(chair));
+    fiddle::LayerRow layer;
+    layer.id = ids.back().toStdString();
+    layer.chairId = chair.id;
+    layer.patchId = "patch-" + std::to_string(i);
+    layer.patchName = "Violin " + std::to_string(i);
+    layer.libraryName = "Strings";
+    REQUIRE(repository->upsertLayer(layer));
+    auto *strip = f.mixer.getStrip(ids.back());
+    strip->chairId = chair.id;
+    strip->patchId = layer.patchId;
+    strip->layerName = layer.patchName;
+    strip->library = layer.libraryName;
+    strip->family = chair.family;
+  }
+  REQUIRE(f.commands.addGroupBus("Strings", {ids[0], ids[1]}));
+  auto *bus = f.mixer.getAllGroupBuses().front();
+  addEffect(bus->audioEngine(), "bus-pre", 1.5f);
+  addEffect(f.mixer.getStrip(ids[0])->audioEngine(), "strip-pre", 0.5f);
+  fiddle::MasterInsertSnapshot master;
+  master.slotId = "master-fx";
+  master.description = description(false);
+  REQUIRE(f.mixer.masterAudio().insertProcessor(
+      master, 0, std::make_unique<SignalProcessor>(false, 0.75f)));
+  for (auto *strip : f.mixer.getAllStrips())
+    strip->refreshPluginStateCache();
+
+  // Version A
+  fiddle::StateManager state;
+  state.setVersionStore(&versions);
+  state.setRoutingRepository(repository);
+  state.initialize(sandbox.directory.getChildFile("reuse-state.bin"));
+  const auto savedA = state.saveCurrentState(f.mixer, branch, root);
+  REQUIRE(savedA.kind == fiddle::versioning::ProjectSaveResult::Kind::Committed);
+  const auto versionA = versions.getState(versions.getVersion(savedA.versionId)->stateHash);
+  REQUIRE(versionA.has_value());
+  const auto audioA = renderPassage(f);
+
+  // Version B: change only strip 2's instrument state (0.2 -> 0.5).
+  float changedAmount = 0.5f;
+  REQUIRE(f.mixer.getStrip(ids[1])->applyPluginState(&changedAmount, sizeof(changedAmount), true));
+  const auto savedB = state.saveCurrentState(f.mixer, branch, savedA.versionId);
+  REQUIRE(savedB.kind == fiddle::versioning::ProjectSaveResult::Kind::Committed);
+  const auto versionB = versions.getState(versions.getVersion(savedB.versionId)->stateHash);
+  REQUIRE(versionB.has_value());
+
+  // 1) Restore Version A while live mixer is at Version B:
+  //    2 instruments untouched, 1 applied in-place, 0 created, 0 FX recreated.
+  int finished = 0;
+  std::set<juce::String> visitedEditors;
+  auto callbacks = restoreCallbacks(finished);
+  callbacks.wasInstrumentEditorVisited = [&visitedEditors](const juce::String &id) {
+    return visitedEditors.count(id) > 0;
+  };
+  fiddle::ProjectRestoreService restore(f.mixer, versions, repository, callbacks);
+
+  SignalProcessor::instancesCreated = 0;
+  SignalProcessor::stateRestores = 0;
+  const auto result1 = restore.restore(*versionA);
+  REQUIRE(result1.accepted);
+  REQUIRE(result1.instrumentsReusedUnchanged == 2);
+  REQUIRE(result1.instrumentsReusedStateApplied == 1);
+  REQUIRE(result1.instrumentsLoadedFresh == 0);
+  pumpUntil([&] { return !restore.isLoading(); });
+  REQUIRE(finished == 1);
+  REQUIRE(SignalProcessor::instancesCreated == 0);
+  REQUIRE(SignalProcessor::stateRestores == 1);
+  requireSameAudio(renderPassage(f), audioA);
+
+  // 2) Unsaved edit while editor was visited: mutate the live processor
+  //    directly (leaving cachedPluginState equal to A) to simulate an unpolled
+  //    vendor-editor edit before switching branches. Restoring Version A must
+  //    still call setStateInformation on strip 0 to revert it.
+  float unsavedAmount = 0.9f;
+  procs[0]->setStateInformation(&unsavedAmount, sizeof(unsavedAmount));
+  visitedEditors.insert(ids[0]);
+  SignalProcessor::instancesCreated = 0;
+  SignalProcessor::stateRestores = 0;
+  const auto result2 = restore.restore(*versionA);
+  REQUIRE(result2.accepted);
+  REQUIRE(result2.instrumentsReusedUnchanged == 2);
+  REQUIRE(result2.instrumentsReusedStateApplied == 1);
+  REQUIRE(result2.instrumentsLoadedFresh == 0);
+  pumpUntil([&] { return !restore.isLoading(); });
+  REQUIRE(finished == 2);
+  REQUIRE(SignalProcessor::instancesCreated == 0);
+  REQUIRE(SignalProcessor::stateRestores == 1);
+  // Verify live audio really reverted to A (0.1f), not unsaved 0.9f.
+  requireSameAudio(renderPassage(f), audioA);
+  visitedEditors.clear();
+
+  // 3) Version C: drop layer 0, add a renamed-ID layer reusing uid 101 + a 4th
+  //    layer needing a fresh load -> 3 reused, only 1 fresh instantiation.
+  auto versionC = *versionA;
+  versionC.routingState.layers[0].id = "layer-recreated-uuid";
+  auto fourthLayer = versionC.routingState.layers[2];
+  fourthLayer.id = "layer-fourth-fresh";
+  fourthLayer.position = 1;
+  versionC.routingState.layers.push_back(fourthLayer);
+  SignalProcessor::instancesCreated = 0;
+  SignalProcessor::stateRestores = 0;
+  const auto result3 = restore.restore(versionC);
+  REQUIRE(result3.accepted);
+  REQUIRE(result3.instrumentsReusedUnchanged + result3.instrumentsReusedStateApplied == 3);
+  REQUIRE(result3.instrumentsLoadedFresh == 1);
+  pumpUntil([&] { return !restore.isLoading(); });
+  REQUIRE(finished == 3);
+  REQUIRE(SignalProcessor::instancesCreated == 1);
+  REQUIRE(f.mixer.getStrip("layer-recreated-uuid") != nullptr);
+  REQUIRE(f.mixer.getStrip("layer-fourth-fresh") != nullptr);
+  REQUIRE(f.mixer.getStrip("layer-fourth-fresh")->hasPlugin());
+
+  // 4) Pass 3: restore back to Version A with strip 0's instrument removed
+  //    (pluginUid == 0) while keeping strip 0's insert FX rack intact.
+  REQUIRE(restore.restore(*versionA).accepted);
+  pumpUntil([&] { return !restore.isLoading(); });
+  auto versionNoInstr = *versionA;
+  const auto origBlob0Hash = versionNoInstr.routingState.layers[0].stripHash;
+  auto emptyInstrBlob = *versions.getStripBlob(origBlob0Hash);
+  emptyInstrBlob.pluginUid = 0;
+  emptyInstrBlob.pluginState.clear();
+  const auto emptyInstrHash = emptyInstrBlob.computeHash();
+  versions.getStorage().putStripBlob(emptyInstrHash, emptyInstrBlob);
+  versionNoInstr.routingState.layers[0].stripHash = emptyInstrHash;
+  std::replace(versionNoInstr.stripHashes.begin(), versionNoInstr.stripHashes.end(),
+               origBlob0Hash, emptyInstrHash);
+  SignalProcessor::instancesCreated = 0;
+  SignalProcessor::stateRestores = 0;
+  const auto result4 = restore.restore(versionNoInstr);
+  REQUIRE(result4.accepted);
+  REQUIRE(result4.instrumentsReusedUnchanged == 2);
+  REQUIRE(result4.instrumentsLoadedFresh == 0);
+  pumpUntil([&] { return !restore.isLoading(); });
+  REQUIRE(SignalProcessor::instancesCreated == 0); // strip-pre FX kept without reload!
+  REQUIRE(SignalProcessor::stateRestores == 0);
+  REQUIRE(!f.mixer.getStrip(ids[0])->hasPlugin());
+  REQUIRE(f.mixer.getStrip(ids[0])->audioEngine().snapshot("strip-pre").has_value());
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -5896,6 +6072,7 @@ int main(int argc, char **argv) {
   run("persistent chair target and blend undo", testPersistentChairTargetAndBlendUndo);
   run("historical mixer save forks and survives reopen", testHistoricalMixerSaveForkSurvivesReopen);
   run("restore recreates audio after database reopen", testRestoreRecreatesAudioAfterDatabaseReopen);
+  run("branch switch reuses unchanged instruments and inserts in place", testBranchSwitchReusesUnchangedPluginsAndAppliesStateInPlace);
   run("missing plug-ins and superseded restore", testMissingPluginsAndSupersededRestore);
   run("restore converts versions saved before chairs", testRestoreConvertsVersionsSavedBeforeChairs);
   run("cancelled rebuild retains published host state", testCancelledStateRebuildRetainsPublishedBlob);

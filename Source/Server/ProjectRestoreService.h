@@ -27,6 +27,11 @@ public:
     std::function<void(MixerStrip &)> stripCreated;
     std::function<void(GroupBus &)> busCreated;
     std::function<void(MixerStrip &)> instrumentReady;
+    /// Optional: true if the live strip's instrument editor was opened since
+    /// the last clean state, so its live state may differ from cachedState.
+    std::function<bool(const juce::String &stripId)> wasInstrumentEditorVisited;
+    /// Optional: throttled progress notification while paced async loads run.
+    std::function<void()> progress;
     /// Deferred until all asynchronous loads finish (missing plug-ins count
     /// as finished). Never called for a rejected or superseded restore.
     std::function<void()> finished;
@@ -40,6 +45,9 @@ public:
     /// Chairs of a version saved before chair buses whose layers had different
     /// outputs or sends, so their combined chair routing is not exact.
     std::vector<std::string> inexactChairRouting;
+    int instrumentsReusedUnchanged = 0;
+    int instrumentsReusedStateApplied = 0;
+    int instrumentsLoadedFresh = 0;
   };
 
   ProjectRestoreService(MixerModel &, versioning::VersionStore &,
@@ -61,7 +69,8 @@ private:
                         const std::shared_ptr<Session> &);
   void restoreBuses(const versioning::FiddleState &,
                     const std::map<std::string, std::vector<AudioSend>> &chairSends,
-                    const std::shared_ptr<Session> &);
+                    const std::shared_ptr<Session> &,
+                    MixerModel::DetachedState *previous = nullptr);
   std::vector<std::string> migrateLegacyRouting(
       const std::map<juce::String, std::vector<LegacyLayerRouting>> &,
       const std::map<std::string, std::vector<AudioSend>> &chairSends,

@@ -73,6 +73,14 @@ public:
                        bool notify = true);
   bool remove(const juce::String &slotId, bool notify = true);
   void clear(bool notify = true);
+  /// Replace balance and pre/post-fader racks to match snapshot, reusing live
+  /// loaded insert plug-ins whose identity matches and skipping state reload
+  /// when untouched and byte-identical. Calls makeCompletion once per insert
+  /// that requires an asynchronous load.
+  void reconcile(const StripAudioSnapshot &snapshot,
+                 juce::AudioPluginFormatManager &formatManager,
+                 const std::function<LoadCompletion()> &makeCompletion,
+                 bool notify = true);
   bool move(const juce::String &slotId, StripInsertPosition newPosition,
             int newIndex, bool notify = true);
   bool setBypassed(const juce::String &slotId, bool bypassed,

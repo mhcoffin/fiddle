@@ -2803,8 +2803,13 @@ ProjectRestoreService &MainComponent::projectRestoreService() {
       pluginStateSettleUntilMs_[strip.id] =
           juce::Time::getMillisecondCounter() + kPluginStateSettleMs;
     };
+    callbacks.wasInstrumentEditorVisited = [this](const juce::String &stripId) {
+      const auto it = instrumentEditors_.find(stripId);
+      return it != instrumentEditors_.end() && it->second.seen;
+    };
+    callbacks.progress = [this] { pushMixerState(false); };
     callbacks.finished = [this] {
-      saveAllStripsToDB();
+      saveAllStripsToDB(false);
       persistActiveVersionIdentity();
       pushMixerState(false);
       pushGroupBusState();
@@ -2832,6 +2837,7 @@ void MainComponent::reportInexactChairRouting(const std::vector<std::string> &ch
 }
 
 bool MainComponent::applyVersionState(const versioning::FiddleState &state) {
+  const auto restoreStart = std::chrono::steady_clock::now();
   const auto result = projectRestoreService().restore(state);
   if (!result.accepted) {
     // A failed pre-chair restore may still have added maps; they are
@@ -2841,6 +2847,26 @@ bool MainComponent::applyVersionState(const versioning::FiddleState &state) {
     pushLogMessage("<b>[Restore]</b> Failed: " + juce::String(result.error), true);
     return false;
   }
+  const auto restoreMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - restoreStart)
+                             .count();
+  std::cerr << "[Restore] Applied version in " << restoreMs << "ms ("
+            << result.instrumentsReusedUnchanged << " reused unchanged, "
+            << result.instrumentsReusedStateApplied << " state-applied, "
+            << result.instrumentsLoadedFresh << " fresh)" << std::endl;
+
+  // Prune per-strip tracking maps for strips that are no longer in the mixer.
+  auto pruneMissingStrips = [&](auto &map) {
+    for (auto it = map.begin(); it != map.end();) {
+      if (mixer_.getStrip(it->first) == nullptr)
+        it = map.erase(it);
+      else
+        ++it;
+    }
+  };
+  pruneMissingStrips(pluginFingerprints_);
+  pruneMissingStrips(instrumentEditors_);
+  pruneMissingStrips(pluginStateSettleUntilMs_);
   // Only cancel any remaining queued startup loads and clear the persisted
   // session version identity once the restore was accepted (if rejected,
   // existing strips continue loading untouched). The new identity will be
