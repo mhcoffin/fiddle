@@ -287,6 +287,8 @@ private:
   DoricoLogTracker doricoLogTracker_;
   std::string activeDoricoProjectId_;
   std::optional<int> activeDoricoSessionId_;
+  bool activeProjectProvisional_ = false;
+  uint64_t provisionalLogActivationSeq_ = 0;
   uint64_t lastConsumedLogActivationSeq_ = 0;
   uint64_t lastHandledRealSaveSeq_ = 0;
   int doricoLogPollCounter_ = 0;
@@ -597,7 +599,8 @@ private:
                             const std::string &projectId = {});
   /// Correlate the connecting plugin with DoricoLogTracker + DoricoProjectRepository.
   std::optional<DoricoProjectRecord>
-  resolveConnectedDoricoProject(const std::string &incomingProjectId);
+  resolveConnectedDoricoProject(const std::string &incomingProjectId,
+                                bool isEmptyAnnouncement = false);
   /// Reconcile live Dorico log path changes (Save As / first save) while connected.
   void pollActiveDoricoDocument();
   /// Revert a pending move applied on connect back to the Dorico-saved setup.

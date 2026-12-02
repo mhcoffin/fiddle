@@ -1116,6 +1116,8 @@ void MainComponent::initMidiServer() {
           preReassignmentRequest_.reset();
           activeDoricoProjectId_.clear();
           activeDoricoSessionId_.reset();
+          activeProjectProvisional_ = false;
+          provisionalLogActivationSeq_ = 0;
           lastHandledRealSaveSeq_ = 0;
           setRestoreReport({});
           projectTemplate_.reset();
@@ -1941,6 +1943,8 @@ void MainComponent::handleDoricoSaveRequest(uint64_t requestId) {
     server->sendToClient(response);
 
   if (success && isRealUserSave) {
+    activeProjectProvisional_ = false;
+    provisionalLogActivationSeq_ = 0;
     // After answering Dorico on a real user save: the project was saved with
     // what is installed now, so the banner's list of changes no longer applies,
     // and any pending branch/version move has now been persisted into .dorico.
@@ -2999,19 +3003,61 @@ bool MainComponent::checkoutBranchById(const versioning::BranchId &branchId) {
 
 std::optional<DoricoProjectRecord>
 MainComponent::resolveConnectedDoricoProject(
-    const std::string &incomingProjectId) {
+    const std::string &incomingProjectId, bool isEmptyAnnouncement) {
   auto *repo = db_.getDoricoProjectRepository();
   if (!repo)
     return std::nullopt;
+
+  const std::string previousActiveId = activeDoricoProjectId_;
+  const bool wasProvisional = activeProjectProvisional_;
+  const uint64_t prevProvisionalSeq = provisionalLogActivationSeq_;
+  const bool hadBoundSession = activeDoricoSessionId_.has_value();
 
   (void)doricoLogTracker_.poll();
   const auto connectDoc = doricoLogTracker_.latestDocumentForConnect();
   const uint64_t seq = doricoLogTracker_.activationSequence();
   const bool logUnambiguous = doricoLogTracker_.isFreshlyCreatedDocument() ||
                               doricoLogTracker_.openSessionCount() == 1;
-  const bool pathIsFresh =
+  bool pathIsFresh =
       connectDoc.has_value() && seq != lastConsumedLogActivationSeq_ &&
       logUnambiguous;
+
+  // Dorico's VST3 lifecycle activates the plug-in and announces <new project>
+  // (empty identity) before calling setState() with the .dorico file's real
+  // identity on the SAME TCP connection.
+  //
+  // 1) If setState() arrives with a non-empty projectId that differs from a
+  //    provisional row just minted by the pre-setState() announcement, drop
+  //    the provisional row so it leaves no orphan and doesn't squat on
+  //    filePath, then resolve incomingProjectId cleanly.
+  if (!incomingProjectId.empty() && !previousActiveId.empty() &&
+      incomingProjectId != previousActiveId && wasProvisional) {
+    repo->remove(previousActiveId);
+    activeDoricoProjectId_.clear();
+    activeProjectProvisional_ = false;
+    provisionalLogActivationSeq_ = 0;
+    if (connectDoc && seq == prevProvisionalSeq && logUnambiguous)
+      pathIsFresh = true;
+  }
+
+  // 2) If the pre-setState() announcement ran before Opening file flushed to
+  //    application.log (minting an untitled provisional row) and setState()
+  //    now sees a fresh path belonging to an existing project, drop the
+  //    untitled provisional row so path re-binding matches the real project.
+  if (incomingProjectId.empty() && !activeDoricoProjectId_.empty() &&
+      wasProvisional && pathIsFresh && connectDoc &&
+      !connectDoc->filePath.empty() && !connectDoc->isNewFromTemplate) {
+    if (const auto prov = repo->findById(activeDoricoProjectId_);
+        prov && prov->filePath.empty()) {
+      if (const auto existingByPath = repo->findByFilePath(connectDoc->filePath);
+          existingByPath && existingByPath->projectId != activeDoricoProjectId_) {
+        repo->remove(activeDoricoProjectId_);
+        activeDoricoProjectId_.clear();
+        activeProjectProvisional_ = false;
+        provisionalLogActivationSeq_ = 0;
+      }
+    }
+  }
 
   // Only treat an incoming projectId as a stale template ID to discard when
   // Dorico JUST created a new-from-template session (lastCreatedDocId_ set) AND
@@ -3029,9 +3075,19 @@ MainComponent::resolveConnectedDoricoProject(
       pathIsFresh && doricoLogTracker_.isFreshlyCreatedDocument() &&
       connectDoc && connectDoc->isNewFromTemplate && !incomingOwnsSavedPath;
 
-  ProjectConnectionInput input;
-  input.incomingProjectId =
+  // 3) If setState() arrives on the SAME live connection with an empty
+  //    projectId (legacy 2-/4-field .dorico file), reuse the projectId that
+  //    the pre-setState() announcement on this connection just resolved,
+  //    instead of minting a duplicate "Untitled Dorico Project".
+  std::string effectiveIncomingId =
       dropIncomingForTemplate ? std::string() : incomingProjectId;
+  if (effectiveIncomingId.empty() && !activeDoricoProjectId_.empty() &&
+      !dropIncomingForTemplate) {
+    effectiveIncomingId = activeDoricoProjectId_;
+  }
+
+  ProjectConnectionInput input;
+  input.incomingProjectId = effectiveIncomingId;
   input.pathIsFresh = pathIsFresh;
   // Connect time never forks or renames a known projectId: async log lag
   // (e.g. another score still logged as active) must not hijack an existing ID.
@@ -3043,14 +3099,29 @@ MainComponent::resolveConnectedDoricoProject(
   }
 
   const auto resolved = repo->resolveAndUpsertConnection(input);
+  const bool reusedSameActiveProject =
+      !previousActiveId.empty() &&
+      resolved.record.projectId == previousActiveId;
   activeDoricoProjectId_ = resolved.record.projectId;
+  if (isEmptyAnnouncement &&
+      resolved.kind == ProjectConnectionResolution::Kind::CreatedNew) {
+    activeProjectProvisional_ = true;
+    provisionalLogActivationSeq_ = (connectDoc && pathIsFresh) ? seq : 0;
+  } else if (!isEmptyAnnouncement || !reusedSameActiveProject) {
+    activeProjectProvisional_ = false;
+    provisionalLogActivationSeq_ = 0;
+  }
   if (connectDoc && pathIsFresh)
     lastConsumedLogActivationSeq_ = seq;
 
   // Bind the Dorico document session ID when this log session belongs to the
-  // connected project (either matching filePath, or a newly created untitled /
-  // template session so its first save populates filePath cleanly).
-  if (connectDoc &&
+  // connected project, or keep an existing session binding when reusing the
+  // same project across pre-setState() and setState() announcements.
+  if (reusedSameActiveProject && hadBoundSession &&
+      doricoLogTracker_.documentForSession(*activeDoricoSessionId_)
+          .has_value()) {
+    // Keep activeDoricoSessionId_ and lastHandledRealSaveSeq_ intact.
+  } else if (connectDoc &&
       ((!resolved.record.filePath.empty() &&
         connectDoc->filePath == resolved.record.filePath) ||
        (pathIsFresh && resolved.record.filePath.empty() &&
@@ -3182,7 +3253,11 @@ void MainComponent::restoreDoricoProject(
   unresolvedProject_.reset();
   preReassignmentRequest_.reset();
 
-  const auto projectRecord = resolveConnectedDoricoProject(projectId);
+  const bool isEmptyAnnouncement = legacyBranchName.empty() &&
+                                   savedBranchId.empty() &&
+                                   savedVersionId.empty();
+  const auto projectRecord =
+      resolveConnectedDoricoProject(projectId, isEmptyAnnouncement);
   const juce::String projectName =
       projectRecord ? juce::String(projectRecord->displayName) : juce::String();
   auto *projectRepo = db_.getDoricoProjectRepository();
@@ -3353,8 +3428,13 @@ void MainComponent::restoreDoricoProject(
   // 2. Brand-new Dorico project (no saved Fiddle branch/version yet).
   if (legacyBranchName.empty() && savedBranchId.empty() &&
       savedVersionId.empty()) {
+    // Only record current branch/version if this project has no recorded
+    // version yet: Dorico sends an empty <new project> announcement before
+    // setState() on every open, so avoid flashing an existing project onto the
+    // wrong DAG node before setState() restores its real version.
     if (projectRepo && !activeDoricoProjectId_.empty() &&
-        !currentVersionId_.empty()) {
+        !currentVersionId_.empty() &&
+        (!projectRecord || projectRecord->lastVersionId.empty())) {
       projectRepo->recordProjectState(
           activeDoricoProjectId_, currentBranchId_, currentVersionId_,
           branchNameOf(currentBranchId_).toStdString(), /*clearPending=*/false);
