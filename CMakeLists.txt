@@ -232,12 +232,6 @@ target_sources(FiddleServer PRIVATE
     Source/Server/LuaPlugin.h
     Source/Server/LuaParamJson.h
     Source/Server/LuaAnnotator.h
-    Source/Server/HarmonicState.h
-    Source/Server/HarmonicAnalyzer.cpp
-    Source/Server/HarmonicAnalyzer.h
-    Source/Server/HarmonicAnalysisService.cpp
-    Source/Server/HarmonicAnalysisService.h
-    Source/Server/TonalContext.h
     Source/Server/AnnotatorChain.h
     Source/Server/PercussionMap.cpp
     Source/Server/LibraryMaps.cpp
@@ -858,25 +852,6 @@ foreach(ui_test IN LISTS UI_TEST_FILES)
 endforeach()
 
 # ==============================================================================
-# HarmonicAnalyzerTest — test executable for HMM harmonic analysis engine
-# ==============================================================================
-add_executable(HarmonicAnalyzerTest
-    Source/Server/tests/HarmonicAnalyzerTest.cpp
-    Source/Server/HarmonicAnalyzer.cpp
-)
-
-target_include_directories(HarmonicAnalyzerTest PRIVATE
-    Source/Server
-)
-
-target_compile_features(HarmonicAnalyzerTest PRIVATE cxx_std_20)
-add_test(NAME harmonic_analyzer COMMAND HarmonicAnalyzerTest)
-set_tests_properties(harmonic_analyzer PROPERTIES
-    LABELS "harmonic;known-failure"
-    WILL_FAIL TRUE
-)
-
-# ==============================================================================
 # TransportTest — transport lifecycle and MIDI channel-state regression tests
 # ==============================================================================
 add_executable(TransportTest
@@ -1440,8 +1415,6 @@ target_sources(MixerIntegrationTest PRIVATE
     Source/Server/RealtimeMidiScheduler.cpp
     Source/Server/NoteInspection.cpp
     Source/Server/LuaPlugin.cpp
-    Source/Server/HarmonicAnalysisService.cpp
-    Source/Server/HarmonicAnalyzer.cpp
     Source/Server/MasterInstrumentList.cpp
     Source/Server/ExpressionMapParser.cpp
     Source/Server/ExpressionMapLibrary.cpp

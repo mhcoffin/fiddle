@@ -92,7 +92,6 @@ instrument (even on layers without an expression map).
 |---|---|
 | `ctx.params` | the parameters' values (see Parameters), read only: a name the script doesn't declare is an error |
 | `ctx.state` | a table for the script's own use. Fiddle empties it before every `on_reset`, so each pass starts the same |
-| `ctx.harmony` | Fiddle's harmonic analysis: `key_root` (0–11, 0 is C), `is_minor`, `confidence`, `chord_root`, `chord_quality` (`"maj"`, `"min"`, `"dim"`, `"aug"`, `"dom7"`, `"maj7"`, `"min7"`, `"dim7"`, `"hdim7"`), `bass_root`, and for a note `is_diatonic` and `scale_degree` (1–7, 0 if chromatic) |
 | `ctx.tempo_bpm` | Dorico's tempo |
 | `ctx.time_ms` | when, on Fiddle's clock: only differences mean anything |
 

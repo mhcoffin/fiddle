@@ -167,7 +167,6 @@ private:
     LuaContext lua;
     lua.timeMs = ctx.currentTimeMs;
     lua.tempoBpm = ctx.tempoBpm;
-    lua.tonalContext = ctx.tonalContext;
     lua.layerDynamics = ctx.layerDynamics.value_or(ctx.doricoDynamics);
     lua.isUnpitched = ctx.isUnpitched;
     return lua;

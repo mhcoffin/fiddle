@@ -27,7 +27,6 @@
 #include "ScoreTest.h"
 #include "ToolWindow.h"
 
-#include "HarmonicAnalysisService.h"
 #include "MessageRouter.h"
 #include "MetronomeTempoTracker.h"
 #include "StateManager.h"
@@ -207,10 +206,6 @@ private:
   std::atomic<double> hostSampleRate_{0.0};
   juce::String connectionWarning_;
   bool doricoConnected_ = false; // Fiddle's Dorico plug-in is connected
-
-  /// Global harmonic analysis service (joint key/chord HMM).
-  /// Owned here; MixerModel holds a raw ptr.
-  HarmonicAnalysisService harmonicService_;
 
   double getDelayedTriggerTimeMs();
   /// The presentation time a Dorico event arriving now plays at, whether or

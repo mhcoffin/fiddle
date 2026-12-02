@@ -2375,21 +2375,19 @@ void testLuaScriptApi() {
   REQUIRE(errors.size() == 1);
   errors.clear();
 
-  // ctx: params, state (emptied by every reset), harmony, tempo and time.
+  // ctx: params, state (emptied by every reset), tempo and time.
   auto counting = load(R"lua(return {
     params = { { name = 'step', type = 'int', min = 1, max = 4, default = 2 } },
     on_reset = function(ctx) assert(ctx.state.count == nil) ctx.state.count = 0 end,
     on_note = function(note, ctx)
       ctx.state.count = ctx.state.count + ctx.params.step
       note.velocity = ctx.state.count
-      assert(ctx.harmony.chord_quality == "dom7" and ctx.harmony.bass_root == 7)
+      assert(ctx.harmony == nil)
       assert(ctx.tempo_bpm == 90 and ctx.time_ms == 2105)
     end })lua");
   fiddle::LuaContext context;
   context.tempoBpm = 90;
   context.timeMs = 2105;
-  context.tonalContext.chord_quality = 4;
-  context.tonalContext.bass_pitch_class = 7;
   REQUIRE(counting->onNote(makeNote(9, 60), context)->velocity == 2);
   REQUIRE(counting->onNote(makeNote(9, 60), context)->velocity == 4);
   counting->setEnabled(false);
@@ -2428,6 +2426,13 @@ void testLuaScriptApi() {
   REQUIRE(file.replaceWithText("return { params = { { name = 'amount', type = 'float', min = 0, max = 10, default = 2 } },"
                                " on_note = function(note, ctx) end }"));
   MixerFixture f;
+  REQUIRE(f.mixer.tempoBpm() == 120.0);
+  f.mixer.setTempoBpm(96.0);
+  REQUIRE(f.mixer.tempoBpm() == 96.0);
+  f.mixer.setTempoBpm(0.0);
+  REQUIRE(f.mixer.tempoBpm() == 120.0);
+  f.mixer.setTempoBpm(-10.0);
+  REQUIRE(f.mixer.tempoBpm() == 120.0);
   const auto id = f.mixer.addStrip();
   auto *strip = f.mixer.getStrip(id);
   auto copy = std::make_shared<fiddle::LuaPlugin>(file.getFullPathName().toStdString());

@@ -130,10 +130,6 @@ end
 return { note = make_note, controller = make_controller, params = make_params }
 )lua";
 
-// Chord qualities by TonalContext::chord_quality (hmm::ChordQuality).
-constexpr std::array<const char *, 9> kChordQualities = {
-    "maj", "min", "dim", "aug", "dom7", "maj7", "min7", "dim7", "hdim7"};
-
 // Scripts name techniques without Dorico's "pt." prefix.
 std::string techniqueName(const std::string &id) {
   return id.rfind("pt.", 0) == 0 ? id.substr(3) : id;
@@ -678,20 +674,6 @@ sol::table LuaPlugin::contextToLua(const LuaContext &ctx) {
   t["state"] = state_;
   t["time_ms"] = ctx.timeMs;
   t["tempo_bpm"] = ctx.tempoBpm;
-  const auto &tonal = ctx.tonalContext;
-  sol::table harmony = lua.create_table();
-  harmony["key_root"] = tonal.current_key_root;
-  harmony["is_minor"] = tonal.is_minor;
-  harmony["confidence"] = tonal.confidence;
-  harmony["is_diatonic"] = tonal.is_diatonic;
-  harmony["scale_degree"] = tonal.scale_degree;
-  harmony["chord_root"] = tonal.chord_root;
-  harmony["chord_quality"] =
-      tonal.chord_quality >= 0 && tonal.chord_quality < static_cast<int>(kChordQualities.size())
-          ? kChordQualities[static_cast<size_t>(tonal.chord_quality)]
-          : "maj";
-  harmony["bass_root"] = tonal.bass_pitch_class;
-  t["harmony"] = harmony;
   return t;
 }
 

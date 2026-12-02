@@ -87,8 +87,6 @@ ctest --test-dir build --output-on-failure -R '^mixer_integration$' --repeat unt
 - Every CTest test has a bounded timeout.
 - GitHub CI builds the same aggregate target, runs the stable suite, and keeps
   JUnit results and CTest failure logs as downloadable artefacts.
-- Harmonic analysis remains separately labelled `known-failure`, with the
-  existing expected-failure check. It is excluded from the stable suite.
 
 The existing UI suite contains both real pure-function tests and source-text
 contract checks. The latter do not prove that a button is clickable, that an

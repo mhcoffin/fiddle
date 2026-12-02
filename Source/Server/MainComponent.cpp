@@ -496,68 +496,7 @@ void MainComponent::initExpressionMapLibrary() {
 void MainComponent::initMidiServer() {
   // Set up note/MIDI callbacks, server, and start listening
   {
-    // Start the harmonic analysis service (HMM-based key/chord detection)
-    // and wire it to the mixer. The service is owned by MainComponent;
-    // MixerModel holds a raw ptr.
-    harmonicService_.setBpm(currentBpm_.load(std::memory_order_relaxed));
-    harmonicService_.setPlaybackDelayMs(mixer_.getPlaybackDelayMs());
-    harmonicService_.buildDefaultEmissions();
-
-    // Load trained transition matrix from bundle resources.
-    {
-      auto bundleDir =
-          juce::File::getSpecialLocation(juce::File::currentExecutableFile)
-              .getParentDirectory();
-      auto transFile =
-          bundleDir.getChildFile("resources/hmm/cpe_transitions.bin");
-      if (!transFile.existsAsFile()) {
-        // Also check project resources dir (for dev builds).
-        // From MacOS dir, project root is 6 levels up:
-        // MacOS → Contents → .app → Debug → FiddleServer_artefacts → build →
-        // project
-        auto projectRoot = bundleDir;
-        for (int i = 0; i < 6; ++i)
-          projectRoot = projectRoot.getParentDirectory();
-        auto projectResources =
-            projectRoot.getChildFile("resources/hmm/cpe_transitions.bin");
-        if (projectResources.existsAsFile())
-          transFile = projectResources;
-      }
-
-      if (transFile.existsAsFile()) {
-        juce::MemoryBlock data;
-        transFile.loadFileAsData(data);
-        if (harmonicService_.loadTransitionMatrix(data.getData(),
-                                                  data.getSize()))
-          std::cerr << "[Init] Loaded transition matrix: "
-                    << transFile.getFullPathName() << std::endl;
-        else
-          std::cerr << "[Init] WARNING: Failed to parse transition matrix"
-                    << std::endl;
-
-        // Load degree priors from the same directory.
-        auto priorsFile = transFile.getSiblingFile("degree_priors.bin");
-        if (priorsFile.existsAsFile()) {
-          juce::MemoryBlock priorsData;
-          priorsFile.loadFileAsData(priorsData);
-          if (harmonicService_.loadDegreePriors(priorsData.getData(),
-                                                priorsData.getSize()))
-            std::cerr << "[Init] Loaded degree priors: "
-                      << priorsFile.getFullPathName() << std::endl;
-          else
-            std::cerr << "[Init] WARNING: Failed to parse degree priors"
-                      << std::endl;
-        }
-      } else {
-        std::cerr
-            << "[Init] No transition matrix found; using emission-only mode"
-            << std::endl;
-      }
-    }
-
-    mixer_.setHarmonicService(&harmonicService_);
-    harmonicService_.start();
-    std::cerr << "[Init] HarmonicAnalysisService started" << std::endl;
+    mixer_.setTempoBpm(currentBpm_.load(std::memory_order_relaxed));
 
     // Wire metronome tempo tracker callback.
     // When the tracker detects a tempo change from the click track,
@@ -565,7 +504,7 @@ void MainComponent::initMidiServer() {
     metronomeTracker_.onTempoChanged = [this](double bpm, int tsNum, int tsDen,
                                               uint64_t samplePos) {
       currentBpm_.store(bpm, std::memory_order_relaxed);
-      harmonicService_.setBpm(bpm);
+      mixer_.setTempoBpm(bpm);
 
       juce::DynamicObject::Ptr tempoObj = new juce::DynamicObject();
       tempoObj->setProperty("bpm", bpm);
@@ -673,11 +612,6 @@ void MainComponent::initMidiServer() {
            // n.channel() from Dorico is 1-based; strip inputChannel is
            // 0-based, so subtract 1.
 
-           // Feed the harmonic analysis service.
-           harmonicService_.onNoteEvent(
-               (int)n.note_number(), true, (int)n.start_velocity(),
-               juce::Time::getMillisecondCounterHiRes());
-
            // Routed now, or after the dynamic Dorico sends just after it
            // (pinned bridges); either way at this trigger time.
            noteStartSettler_.noteStarted(n, triggerTimeMs,
@@ -697,11 +631,6 @@ void MainComponent::initMidiServer() {
 
            double triggerTimeMs = getDelayedTriggerTimeMs();
            // Route through annotator-aware path.
-
-           // Feed the harmonic analysis service.
-           harmonicService_.onNoteEvent(
-               (int)n.note_number(), false, 0,
-               juce::Time::getMillisecondCounterHiRes());
 
            int noteOffPort = (int)n.port();
            // Always route the note-off to the VST.
@@ -741,19 +670,17 @@ void MainComponent::initMidiServer() {
                // set; missing Dorico NoteOffs must never leave voices sounding.
                noteStartSettler_.releaseAll();
                mixer_.allNotesOff();
-               harmonicService_.onTransportStop();
              }
            }
 
            // Live tempo from FiddleNative's ProcessContext.
-           // Forward to the classifier so beat-duration weighting is accurate.
            if (event.has_tempo() && event.tempo().bpm() > 0.0) {
              double bpm = event.tempo().bpm();
              currentBpm_.store(bpm, std::memory_order_relaxed);
              fiddle::hostTransport().setTempo(
                  bpm, event.tempo().time_sig_numerator(),
                  event.tempo().time_sig_denominator());
-             harmonicService_.setBpm(bpm);
+             mixer_.setTempoBpm(bpm);
              std::cerr << "[Tempo] BPM=" << bpm
                        << " timeSig=" << event.tempo().time_sig_numerator()
                        << "/" << event.tempo().time_sig_denominator()
@@ -1216,7 +1143,6 @@ void MainComponent::initMidiServer() {
           noteStartSettler_.releaseAll();
           noteTracker.resetForTransportStop();
           mixer_.allNotesOff();
-          harmonicService_.onTransportStop();
           metronomeTracker_.reset();
           if (metronomeHealth_.reset())
             pushMetronomeStatus();

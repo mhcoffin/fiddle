@@ -2,7 +2,6 @@
 #include "HostTransport.h"
 #include "NoteInspection.h"
 
-#include "HarmonicAnalysisService.h"
 #include "MasterInstrumentList.h"
 
 namespace fiddle {
@@ -855,15 +854,6 @@ MixerStrip::NoteIdentity noteIdentity(const fiddle::Note &note) {
 
 void MixerModel::routeAnnotatedNoteOn(int port, int channel, fiddle::Note &inputNote,
                                       double triggerTimeMs) {
-  // ── Read tonal context from the harmonic analysis service ─────────────
-  // The service is fed by MainComponent (onNoteEvent), so we just read.
-  TonalContext tonalCtx;
-  if (harmonicService_) {
-    TonalContext keyCtx = harmonicService_->getContext();
-    tonalCtx = HarmonicAnalysisService::annotateNote(
-        keyCtx, static_cast<int>(inputNote.note_number()));
-  }
-
   auto graphRead = audioGraph_.read();
   auto *graph = graphRead.get();
   if (!graph)
@@ -886,7 +876,6 @@ void MixerModel::routeAnnotatedNoteOn(int port, int channel, fiddle::Note &input
     ctx.stripChannel = channel + 1; // convert 0-based to 1-based
     ctx.currentTimeMs = triggerTimeMs;
     ctx.sampleRate = currentSampleRate_;
-    ctx.tonalContext = tonalCtx; // inject tonal context
     ctx.tempoBpm = tempoBpm();
     ctx.doricoDurationPercents = doricoDurationPercents();
     ctx.doricoSwitchLeadTicks = doricoSwitchLeadTicks_.load(std::memory_order_relaxed);
@@ -985,10 +974,6 @@ void MixerModel::routeAnnotatedNoteOn(int port, int channel, fiddle::Note &input
 void MixerModel::routeAnnotatedNoteOff(int port, int channel,
                                        fiddle::Note &inputNote,
                                        double triggerTimeMs) {
-  // Note removal from the HMM is handled internally by the
-  // HarmonicAnalysisService (via onNoteEvent called from MainComponent).
-  // No action needed here.
-
   auto graphRead = audioGraph_.read();
   auto *graph = graphRead.get();
   if (!graph)
@@ -1061,8 +1046,13 @@ void MixerModel::routeAnnotatedNoteOff(int port, int channel,
   }
 }
 
+void MixerModel::setTempoBpm(double bpm) {
+  tempoBpm_.store(std::isfinite(bpm) && bpm > 0.0 ? bpm : 120.0,
+                  std::memory_order_relaxed);
+}
+
 double MixerModel::tempoBpm() const {
-  return harmonicService_ ? harmonicService_->currentBpmSnapshot() : 120.0;
+  return tempoBpm_.load(std::memory_order_relaxed);
 }
 
 void MixerModel::transportStarted(double triggerTimeMs) {
@@ -1204,9 +1194,6 @@ void MixerModel::routeAnnotatedCC(int port, int channel,
   if (!graph)
     return;
 
-  // Scripts see the key and chord (docs/lua-scripts.md).
-  const TonalContext tonalCtx = harmonicService_ ? harmonicService_->getContext() : TonalContext{};
-
   for (auto *strip : graph->strips) {
     if (!strip->matchesInput(port, channel))
       continue;
@@ -1220,7 +1207,6 @@ void MixerModel::routeAnnotatedCC(int port, int channel,
     ctx.doricoDurationPercents = doricoDurationPercents();
     ctx.doricoSwitchLeadTicks = doricoSwitchLeadTicks_.load(std::memory_order_relaxed);
     ctx.doricoDynamics = doricoDynamics();
-    ctx.tonalContext = tonalCtx;
     auto midiLock = strip->lockMidiState();
     const double t = triggerTimeMs + strip->annotator->controllerOffsetMs();
 
@@ -1440,10 +1426,6 @@ void MixerModel::syncStripsToInstruments(
     for (auto &strip : removedStrips)
       trashStrips_.push_back(std::move(strip));
   }
-}
-
-void MixerModel::setHarmonicService(HarmonicAnalysisService *service) {
-  harmonicService_ = service;
 }
 
 void MixerModel::commitAudioGraph(bool resetDelays) {

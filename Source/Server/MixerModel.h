@@ -18,7 +18,6 @@
 
 namespace fiddle {
 
-class HarmonicAnalysisService;
 class MasterInstrumentList;
 
 /// Lightweight snapshot of strip state for undo/redo.
@@ -324,9 +323,10 @@ public:
   /// port/channel no longer appears. Preserves existing plugin assignments.
   void syncStripsToInstruments(const MasterInstrumentList &masterList);
 
-  /// Set the harmonic analysis service (owned by MainComponent, not
-  /// MixerModel).
-  void setHarmonicService(HarmonicAnalysisService *service);
+  /// Update the live Dorico tempo (BPM), used for tick-based timing and
+  /// Lua `ctx.tempo_bpm`.
+  void setTempoBpm(double bpm);
+  double tempoBpm() const;
 
 private:
   // Only the main thread accesses these UI representations
@@ -367,9 +367,7 @@ private:
   mutable std::mutex doricoDynamicsMutex_; // message thread writes, MIDI thread reads
   DoricoDynamics doricoDynamics_;
 
-  // Harmonic analysis service (optional). Owned by MainComponent.
-  HarmonicAnalysisService *harmonicService_ = nullptr;
-  double tempoBpm() const; // live Dorico tempo (120 without the service)
+  std::atomic<double> tempoBpm_{120.0};
   DoricoDynamics doricoDynamics() const {
     std::lock_guard<std::mutex> lock(doricoDynamicsMutex_);
     return doricoDynamics_;

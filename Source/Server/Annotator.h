@@ -4,7 +4,6 @@
 #include "DoricoPlaybackOptions.h"
 #include "NoteInspection.h"
 #include "PinnedDynamics.h"
-#include "TonalContext.h"
 #include "midi_event.pb.h"
 #include <array>
 #include <cstdint>
@@ -45,11 +44,6 @@ struct AnnotatorContext {
 
   /// Current CC state: currentCCs[channel_0based][ccNumber] → value (0-127).
   const std::array<std::array<uint8_t, 128>, 16> *currentCCs = nullptr;
-
-  /// Tonal context computed by TonalCenterClassifier for the current note.
-  /// key-level fields are populated first, then annotateNote() fills
-  /// is_diatonic and scale_degree before the annotator chain runs.
-  TonalContext tonalContext;
 };
 
 /**

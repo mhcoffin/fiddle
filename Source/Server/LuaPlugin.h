@@ -1,7 +1,6 @@
 #pragma once
 
 #include "DoricoPlaybackOptions.h"
-#include "TonalContext.h"
 #include "midi_event.pb.h"
 #include <atomic>
 #include <cstdint>
@@ -65,7 +64,6 @@ std::optional<LuaParamValue> validLuaParamValue(const LuaPluginMeta::Param &para
 struct LuaContext {
   double timeMs = 0.0;     // Fiddle's clock: only differences mean anything
   double tempoBpm = 120.0;
-  TonalContext tonalContext;
   DoricoDynamics layerDynamics;
   bool isUnpitched = false;
 };

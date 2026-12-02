@@ -29,11 +29,6 @@ jobs:
       - name: Run stable tests
         run: ctest --test-dir build/ci -C Release --output-on-failure --no-tests=error --output-junit stable-tests.xml -L stable
 
-      - name: Confirm documented failures
-        run: >-
-          ctest --test-dir build/ci -C Release --output-on-failure
-          -L known-failure
-
       - name: Preserve test reports
         if: always()
         uses: actions/upload-artifact@v4
