@@ -12,6 +12,7 @@ namespace fiddle {
 
 enum class RestoreOutcome {
   exact,         // the version the project was saved with
+  reassigned,    // a pending move in Fiddle overrode the version saved in Dorico
   newerOnBranch, // that version is gone; the latest version of its branch
   byBranchName,  // a project saved before Fiddle recorded IDs, by branch name
   notFound,      // the project's setup isn't in this Fiddle database
@@ -20,11 +21,13 @@ enum class RestoreOutcome {
 
 struct RestoreReportInput {
   RestoreOutcome outcome = RestoreOutcome::exact;
+  juce::String projectName;     // known Dorico project display name (optional)
   juce::String savedBranchName; // the branch name the project recorded
   juce::String branchName;      // the branch Fiddle uses now
   juce::String savedEditsBranch; // unsaved edits were saved here before switching
   juce::String error;
   bool retryAfterEdits = false; // notSwitched because unsaved edits couldn't be saved
+  bool canRevertReassignment = false; // reassigned and the original saved setup still exists
   /// What may sound different since the project was saved
   /// (environmentChanges in ProjectEnvironment.h).
   std::vector<juce::String> changes;
@@ -72,6 +75,20 @@ inline juce::var buildRestoreReport(const RestoreReportInput &in) {
     title = in.changes.empty() ? kExactTitle : kMaySoundDifferentTitle;
     message = "Fiddle loaded the setup this project was saved with (" + quoted(in.branchName) + ").";
     break;
+  case RestoreOutcome::reassigned: {
+    kind = "reassigned";
+    severity = in.changes.empty() ? "info" : "warning";
+    title = "Project moved to " + quoted(in.branchName);
+    const juce::String proj =
+        in.projectName.isNotEmpty() ? "\"" + in.projectName + "\"" : juce::String("This project");
+    const juce::String fromPart =
+        in.savedBranchName.isNotEmpty() ? " from " + quoted(in.savedBranchName) : juce::String();
+    message = proj + " was moved in Fiddle" + fromPart + " to " + quoted(in.branchName) +
+              ". Save the project in Dorico to make this permanent.";
+    if (in.canRevertReassignment)
+      action = "revertReassignment";
+    break;
+  }
   case RestoreOutcome::newerOnBranch:
     kind = "newerOnBranch";
     title = "This project's saved Fiddle version is gone";

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DoricoProjectRepository.h"
 #include "LibraryRoutingRepository.h"
 #include "MixerModel.h"
 #include "PluginCacheRow.h"
@@ -157,6 +158,10 @@ public:
 
   LibraryRoutingRepository *getLibraryRoutingRepository() const {
     return libraryRoutingRepository_.get();
+  }
+
+  DoricoProjectRepository *getDoricoProjectRepository() const {
+    return doricoProjectRepository_.get();
   }
 
   // ── Strip operations (message thread) ──────────────────────────────
@@ -321,6 +326,7 @@ private:
   mutable std::mutex mutex_;
   std::unique_ptr<versioning::SqliteVersionStorage> versionStorage_;
   std::unique_ptr<LibraryRoutingRepository> libraryRoutingRepository_;
+  std::unique_ptr<DoricoProjectRepository> doricoProjectRepository_;
 
   // Prepared statements
   SqliteStatement stmtSaveStrip_;

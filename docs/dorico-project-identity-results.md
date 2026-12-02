@@ -88,9 +88,64 @@ The native plug-in announces its saved identity when it connects to the server.
 Repeated announcements for the already-loaded version are treated as no-ops;
 this prevents a transient TCP reconnect from discarding unsaved mixer edits.
 
+## Dorico project registry & branch/version reassignment
+
+Each Dorico project also carries a persistent Fiddle-minted **`projectId`** UUID
+appended as an optional fifth field in `ProjectIdentityState` (and exchanged via
+`LoadConfigEvent`, `ConfigStatusEvent`, and `SaveConfigResponse`). Existing
+2-field and 4-field `.dorico` files remain readable and receive a `projectId`
+on their next connect/save.
+
+`FiddleServer` tracks known Dorico projects in SQLite (`dorico_projects`,
+`DoricoProjectRepository`) and correlates active `.dorico` paths with zero OS
+permissions by incrementally tailing Dorico 6's `application.log`
+(`DoricoLogTracker`):
+
+- **Session-scoped & stale-log protection:** `DoricoLogTracker` tracks each
+  Dorico document session ID (`Creating document session: N`) and a monotonic
+  `activationSequence()` incremented on session creation, document activation,
+  `Saving document: N to <path>`, and `Applying playback template`. At connect
+  time, a known `projectId` is never forked or renamed from `application.log`
+  (connect only fills in a missing path), empty `projectId` re-binding requires
+  a fresh log event, and newly created untitled sessions never fall back to a
+  different active document's path. While connected, live polling watches only
+  the connected project's own `activeDoricoSessionId_`, so opening or focusing
+  another reference score in Dorico never alters the connected project's ID or
+  label.
+- **Save As & Project Templates:** Dorico logs both regular saves and Save As
+  via `Saving document: <N> to <path>` before invoking VST3 `getState()`. When
+  a connected session saves to a new unowned path while the previous path still
+  exists on disk, `handleDoricoSaveRequest` polls the log before replying and
+  forks a fresh `projectId` for the copy (without inheriting pending moves
+  meant for the original). For `File.SaveAsTemplate`, `SaveConfigResponse` sets
+  `omit_project_id = true` so the template file writes an empty `projectId`
+  while the live project keeps its ID in memory; and `File.New` sessions
+  (including from `/Project Templates/`) always ignore the template path and
+  mint a fresh `projectId`. (Note: duplicating a `.dorico` file externally in
+  Finder while Dorico is closed preserves its embedded `projectId`.)
+- **Playback template reapply:** A freshly created plug-in instance announces an
+  empty `LoadConfigEvent`; when `DoricoLogTracker` records a fresh activation
+  (`Applying playback template` or document open) matching an existing
+  `file_path`, Fiddle re-binds that project's `projectId` instead of creating a
+  duplicate.
+- **Pending moves (overriding `.dorico`):** Moving one or more Dorico projects
+  to a branch HEAD or exact version in Version History records
+  `(pending_branch_id, pending_version_id)`. If a moved project is currently
+  connected, Fiddle switches immediately; closed projects switch on next open,
+  showing a `reassigned` restore banner (with **Keep original setup** if the
+  previous version still exists, and an explicit template warning if the chairs
+  or bridge maps differ from the project's saved copy). Pending moves stay
+  queued until Dorico performs a real user save (`Saving document: <N> to <path>`),
+  the user commits a descendant version in Fiddle, or the user cancels/switches
+  manually — `File.AutoSave` and close-without-save `getState()` calls still
+  receive valid identities for crash recovery, without clearing pending moves or
+  overwriting `last_*` — and reconnecting with the already-moved target preserves
+  the original revert identity rather than re-triggering or clobbering it.
+
 Regression coverage includes identity codec compatibility, protobuf round
-tripping, exact-version selection, branch-head fallback, and legacy-name
-fallback. The manual acceptance sequence is:
+tripping, exact-version selection, branch-head fallback, legacy-name
+fallback, log tracking, Save As vs. rename vs. re-bind resolution, and pending
+move lifecycle. The manual acceptance sequence is:
 
 1. select B2 in Fiddle;
 2. save and close the Dorico project;

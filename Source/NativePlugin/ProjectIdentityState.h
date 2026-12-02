@@ -10,6 +10,7 @@ struct ProjectIdentityState {
   std::string configVersion;
   std::string branchId;
   std::string versionId;
+  std::string projectId;
 };
 
 inline constexpr int32_t kMaxProjectIdentityFieldBytes = 4096;
@@ -25,12 +26,13 @@ bool writeProjectIdentity(Write &&write, const ProjectIdentityState &identity) {
 
   return writeString(identity.branchName) &&
          writeString(identity.configVersion) &&
-         writeString(identity.branchId) && writeString(identity.versionId);
+         writeString(identity.branchId) && writeString(identity.versionId) &&
+         writeString(identity.projectId);
 }
 
 /// Read the identity tail appended after Fiddle's channel program state.
-/// Branch/version UUIDs are optional because older Dorico projects end after
-/// branchName and configVersion.
+/// Branch/version/project UUIDs are optional because older Dorico projects
+/// end after branchName/configVersion (2 fields) or versionId (4 fields).
 template <typename Read>
 bool readProjectIdentity(Read &&read, ProjectIdentityState &identity) {
   identity = {};
@@ -51,7 +53,9 @@ bool readProjectIdentity(Read &&read, ProjectIdentityState &identity) {
     return true;
   if (!readString(identity.branchId))
     return true;
-  (void)readString(identity.versionId);
+  if (!readString(identity.versionId))
+    return true;
+  (void)readString(identity.projectId);
   return true;
 }
 

@@ -53,6 +53,8 @@ message MidiEvent {
         // as a legacy branch-name fallback for older projects.
         string branch_id = 3;
         string version_id = 4;
+        // Persistent Fiddle-minted UUID identifying this Dorico project.
+        string project_id = 5;
     }
 
     message RestoreStateEvent {
@@ -70,6 +72,7 @@ message MidiEvent {
         string branch_id = 5;
         string version_id = 6;
         uint64 audio_stream_id = 7;
+        string project_id = 8;
     }
 
     // Correlated request/response used when Dorico calls the VST3 getState
@@ -87,6 +90,10 @@ message MidiEvent {
         string branch_id = 5;
         string version_id = 6;
         string error = 7;
+        string project_id = 8;
+        // True during File.SaveAsTemplate: write an empty project_id into the
+        // template file while keeping the live project's projectId in memory.
+        bool omit_project_id = 9;
     }
 
     message TransportEvent {

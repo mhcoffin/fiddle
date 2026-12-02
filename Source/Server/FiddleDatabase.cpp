@@ -11,6 +11,7 @@ bool FiddleDatabase::open(const juce::File &dbFile) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   if (db_) {
+    doricoProjectRepository_.reset();
     versionStorage_.reset();
     libraryRoutingRepository_.reset();
     finalizeStatements();
@@ -39,6 +40,8 @@ bool FiddleDatabase::open(const juce::File &dbFile) {
       std::make_unique<LibraryRoutingRepository>(db_, mutex_);
   versionStorage_ =
       std::make_unique<versioning::SqliteVersionStorage>(db_, mutex_);
+  doricoProjectRepository_ =
+      std::make_unique<DoricoProjectRepository>(db_, mutex_);
 
   std::cerr << "[FiddleDB] Opened: " << dbFile.getFullPathName() << std::endl;
   return true;
@@ -46,6 +49,7 @@ bool FiddleDatabase::open(const juce::File &dbFile) {
 
 void FiddleDatabase::close() {
   std::lock_guard<std::mutex> lock(mutex_);
+  doricoProjectRepository_.reset();
   versionStorage_.reset();
   libraryRoutingRepository_.reset();
   finalizeStatements();
@@ -342,6 +346,23 @@ void FiddleDatabase::createSchema() {
       head_id TEXT NOT NULL
     )
   )");
+
+  exec(R"(
+    CREATE TABLE IF NOT EXISTS dorico_projects (
+      project_id          TEXT PRIMARY KEY,
+      display_name        TEXT NOT NULL DEFAULT '',
+      name_is_custom      INTEGER NOT NULL DEFAULT 0,
+      file_path           TEXT NOT NULL DEFAULT '',
+      last_branch_id      TEXT NOT NULL DEFAULT '',
+      last_version_id     TEXT NOT NULL DEFAULT '',
+      saved_branch_name   TEXT NOT NULL DEFAULT '',
+      pending_branch_id   TEXT NOT NULL DEFAULT '',
+      pending_version_id  TEXT NOT NULL DEFAULT '',
+      last_seen_at        DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  )");
+  exec("CREATE INDEX IF NOT EXISTS idx_dorico_projects_file_path "
+       "ON dorico_projects(file_path)");
 
   exec(R"(
     CREATE TABLE IF NOT EXISTS libraries (

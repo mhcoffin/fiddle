@@ -52,6 +52,8 @@
                 <button type="button" class="primary" onclick={() => dispatchCpp("useCurrentSetupForProject")}>Use current setup</button>
             {:else if report.action === "retry"}
                 <button type="button" class="primary" onclick={() => dispatchCpp("retryProjectRestore")}>Load project setup</button>
+            {:else if report.action === "revertReassignment"}
+                <button type="button" onclick={() => dispatchCpp("revertProjectReassignment")}>Keep original setup</button>
             {/if}
             <button type="button" aria-label="Dismiss project restore report" onclick={dismiss}>Dismiss</button>
         </div>

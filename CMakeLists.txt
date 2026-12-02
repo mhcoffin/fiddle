@@ -213,6 +213,10 @@ target_sources(FiddleServer PRIVATE
     Source/Server/DoricoConfigGenerator.h
     Source/Server/DoricoInstrumentBrowser.cpp
     Source/Server/DoricoInstrumentBrowser.h
+    Source/Server/DoricoLogTracker.cpp
+    Source/Server/DoricoLogTracker.h
+    Source/Server/DoricoProjectRepository.cpp
+    Source/Server/DoricoProjectRepository.h
     Source/Server/MasterInstrumentList.cpp
     Source/Server/MasterInstrumentList.h
     Source/Server/MidiTcpServer.cpp
@@ -1420,6 +1424,8 @@ target_sources(MixerIntegrationTest PRIVATE
     Source/Server/ExpressionMapLibrary.cpp
     Source/Server/ExpressionMapCommandService.cpp
     Source/Server/FiddleDatabase.cpp
+    Source/Server/DoricoLogTracker.cpp
+    Source/Server/DoricoProjectRepository.cpp
     Source/Server/LibraryRoutingRepository.cpp
     Source/Server/SqliteVersionStorage.cpp
     Source/Server/VersionStore.cpp
@@ -1515,6 +1521,15 @@ target_compile_features(ScoreTestTest PRIVATE cxx_std_20)
 target_compile_definitions(ScoreTestTest PRIVATE FIDDLE_TEST_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME score_test_compare COMMAND ScoreTestTest)
 set_tests_properties(score_test_compare PROPERTIES LABELS "score-tests;midi;regression;stable")
+add_executable(DoricoProjectAssociationTest
+    Source/Server/tests/DoricoProjectAssociationTest.cpp
+    Source/Server/DoricoLogTracker.cpp
+    Source/Server/DoricoProjectRepository.cpp)
+target_include_directories(DoricoProjectAssociationTest PRIVATE Source/Server)
+target_link_libraries(DoricoProjectAssociationTest PRIVATE juce::juce_core SQLite::SQLite3)
+target_compile_features(DoricoProjectAssociationTest PRIVATE cxx_std_20)
+add_test(NAME dorico_project_association COMMAND DoricoProjectAssociationTest)
+set_tests_properties(dorico_project_association PROPERTIES LABELS "persistence;dorico;regression;stable")
 foreach(bridge_target FiddleServer MixerIntegrationTest BridgeMapDocumentTest ScoreTestTest)
     target_sources(${bridge_target} PRIVATE Source/Server/BridgeMapDocument.cpp)
     target_link_libraries(${bridge_target} PRIVATE juce::juce_cryptography)

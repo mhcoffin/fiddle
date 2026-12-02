@@ -6,6 +6,8 @@
 #include "DebugWindow.h"
 #include "DebugUiFeed.h"
 #include "DoricoInstrumentBrowser.h"
+#include "DoricoLogTracker.h"
+#include "DoricoProjectRepository.h"
 #include "ExpressionMapLibrary.h"
 #include "ExpressionMapCommandService.h"
 #include "LibraryMaps.h"
@@ -273,11 +275,21 @@ private:
     std::string legacyBranchName;
     versioning::BranchId branchId;
     versioning::VersionId versionId;
+    std::string projectId;
   };
   std::optional<DoricoProjectRequest> pendingDoricoProject_;
   // The connected project's setup isn't loaded (not found, or Fiddle
   // couldn't switch): Dorico keeps this identity until the user chooses.
   std::optional<DoricoProjectRequest> unresolvedProject_;
+  // Saved original identity when a pending Fiddle move overrode what Dorico
+  // announced, so "Keep original setup" can revert before Dorico saves.
+  std::optional<DoricoProjectRequest> preReassignmentRequest_;
+  DoricoLogTracker doricoLogTracker_;
+  std::string activeDoricoProjectId_;
+  std::optional<int> activeDoricoSessionId_;
+  uint64_t lastConsumedLogActivationSeq_ = 0;
+  uint64_t lastHandledRealSaveSeq_ = 0;
+  int doricoLogPollCounter_ = 0;
   juce::var restoreReport_; // ProjectRestoreReport.h; void when none
   void setRestoreReport(const juce::var &report);
   /// What the project's sound depends on now (ProjectEnvironment.h), saved
@@ -538,6 +550,8 @@ private:
   void pushSubnoteToWebView(const fiddle::Subnote &subnote);
   void pushBranches();
   void pushDagHistory();
+  /// Broadcast known Dorico projects and the active connected project ID.
+  void pushDoricoProjects();
   /// Broadcast the current version ID to all ready WebViews.
   void pushCurrentVersion();
 
@@ -579,7 +593,17 @@ private:
   /// Resolve and load branch/version identity received from a Dorico project.
   void restoreDoricoProject(const std::string &legacyBranchName,
                             const versioning::BranchId &branchId,
-                            const versioning::VersionId &versionId);
+                            const versioning::VersionId &versionId,
+                            const std::string &projectId = {});
+  /// Correlate the connecting plugin with DoricoLogTracker + DoricoProjectRepository.
+  std::optional<DoricoProjectRecord>
+  resolveConnectedDoricoProject(const std::string &incomingProjectId);
+  /// Reconcile live Dorico log path changes (Save As / first save) while connected.
+  void pollActiveDoricoDocument();
+  /// Revert a pending move applied on connect back to the Dorico-saved setup.
+  void revertProjectReassignment();
+  /// Note that the user manually chose a branch/version while a project is connected.
+  void noteUserChoseSetupForConnectedProject();
 
   /// Commit dirty state requested by Dorico's VST3 getState callback and send
   /// a correlated response containing the exact persisted identity.

@@ -275,6 +275,17 @@ juce::var MainComponent::agentStatus() const {
   status->setProperty("versionId", juce::String(currentVersionId_));
   status->setProperty("layerCount", mixer_.size());
   status->setProperty("doricoConnected", doricoConnected_);
+  if (doricoConnected_ && !activeDoricoProjectId_.empty()) {
+    if (auto *repo = db_.getDoricoProjectRepository()) {
+      if (auto rec = repo->findById(activeDoricoProjectId_)) {
+        status->setProperty(
+            "activeDoricoProject",
+            object({{"projectId", juce::String(rec->projectId)},
+                    {"displayName", juce::String(rec->displayName)},
+                    {"filePath", juce::String(rec->filePath)}}));
+      }
+    }
+  }
   // What the user was told when the Dorico project connected.
   if (!restoreReport_.isVoid())
     status->setProperty("projectRestore", restoreReport_);

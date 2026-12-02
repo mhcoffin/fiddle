@@ -993,15 +993,11 @@ void MainComponent::initMidiServer() {
         const auto legacyBranchName = event.load_config().config_path();
         const auto branchId = event.load_config().branch_id();
         const auto versionId = event.load_config().version_id();
-        safeCallAsync([this, legacyBranchName, branchId, versionId]() {
+        const auto projectId = event.load_config().project_id();
+        safeCallAsync([this, legacyBranchName, branchId, versionId, projectId]() {
           if (bridgeMapCommands_) bridgeMapCommands_->invalidateVerification();
           pushLogMessage("<b>[Host]</b> Dorico project connected");
-          if (!legacyBranchName.empty() || !branchId.empty() ||
-              !versionId.empty()) {
-            restoreDoricoProject(legacyBranchName, branchId, versionId);
-          } else {
-            pushConfigStatus();
-          }
+          restoreDoricoProject(legacyBranchName, branchId, versionId, projectId);
         });
       }
 
@@ -1117,9 +1113,14 @@ void MainComponent::initMidiServer() {
         if (!connected) {
           pendingDoricoProject_.reset();
           unresolvedProject_.reset();
+          preReassignmentRequest_.reset();
+          activeDoricoProjectId_.clear();
+          activeDoricoSessionId_.reset();
+          lastHandledRealSaveSeq_ = 0;
           setRestoreReport({});
           projectTemplate_.reset();
           broadcastTemplateDirty();
+          pushDoricoProjects();
         }
         broadcastMessage("setConnectionState", connected);
         if (connected) {
@@ -1670,8 +1671,45 @@ void MainComponent::initPluginsAndStrips() {
   std::optional<versioning::VersionId> directDoricoTargetVersion;
   if (pendingDoricoProject_ && versionStore_) {
     const auto &req = *pendingDoricoProject_;
-    const auto target = versionStore_->resolveProjectRestoreTarget(
-        req.branchId, req.versionId, req.legacyBranchName);
+    std::optional<versioning::ProjectRestoreTarget> target;
+    if (auto *repo = db_.getDoricoProjectRepository()) {
+      doricoLogTracker_.poll();
+      std::optional<DoricoProjectRecord> existing;
+      if (!req.projectId.empty()) {
+        existing = repo->findById(req.projectId);
+      } else if (const auto doc = doricoLogTracker_.latestDocumentForConnect();
+                 doc && !doc->filePath.empty() && !doc->isNewFromTemplate &&
+                 (doricoLogTracker_.isFreshlyCreatedDocument() ||
+                  doricoLogTracker_.openSessionCount() == 1) &&
+                 doricoLogTracker_.activationSequence() !=
+                     lastConsumedLogActivationSeq_) {
+        existing = repo->findByFilePath(doc->filePath);
+      }
+      if (existing && existing->hasPendingMove()) {
+        const auto eval = evaluatePendingMove(
+            *existing, req.branchId, req.versionId,
+            [this](const std::string &b, const std::string &v)
+                -> std::optional<std::pair<std::string, std::string>> {
+              auto t = versionStore_->resolveProjectRestoreTarget(b, v, "");
+              if (!t) return std::nullopt;
+              return std::make_pair(t->branchId, t->versionId);
+            },
+            [this](const std::string &anc, const std::string &desc) {
+              return versionStore_->isAncestor(anc, desc);
+            });
+        if (eval.action == PendingMoveEvaluation::Action::Apply ||
+            eval.action == PendingMoveEvaluation::Action::AlreadyOnTarget) {
+          target = versioning::ProjectRestoreTarget{
+              eval.targetVersionId, eval.targetBranchId,
+              versioning::ProjectRestoreTarget::Match::ExactVersion};
+        }
+      }
+    }
+    if (!target && (!req.legacyBranchName.empty() || !req.branchId.empty() ||
+                    !req.versionId.empty())) {
+      target = versionStore_->resolveProjectRestoreTarget(
+          req.branchId, req.versionId, req.legacyBranchName);
+    }
     if (target && (target->branchId != currentBranchId_ ||
                    target->versionId != currentVersionId_)) {
       directDoricoTargetVersion = target->versionId;
@@ -1686,7 +1724,7 @@ void MainComponent::initPluginsAndStrips() {
     const auto request = std::move(*pendingDoricoProject_);
     pendingDoricoProject_.reset();
     restoreDoricoProject(request.legacyBranchName, request.branchId,
-                         request.versionId);
+                         request.versionId, request.projectId);
     if (unresolvedProject_.has_value() ||
         currentVersionId_ != *directDoricoTargetVersion) {
       logStartupPhase(
@@ -1700,7 +1738,7 @@ void MainComponent::initPluginsAndStrips() {
       const auto request = std::move(*pendingDoricoProject_);
       pendingDoricoProject_.reset();
       restoreDoricoProject(request.legacyBranchName, request.branchId,
-                           request.versionId);
+                           request.versionId, request.projectId);
     }
   }
 
@@ -1813,6 +1851,36 @@ void MainComponent::handleDoricoSaveRequest(uint64_t requestId) {
   for (auto *strip : mixer_.getAllStrips())
     strip->audioEngine().consumePluginChanges(suppressPlaybackChanges);
 
+  // Poll Dorico's log BEFORE replying (including for unresolved projects) so
+  // Saving document (Save As / first save), File.AutoSave, and
+  // File.SaveAsTemplate are reflected before SaveConfigResponse is built.
+  (void)doricoLogTracker_.poll();
+  const bool savingAsTemplate = doricoLogTracker_.isSavingAsTemplate();
+  if (!savingAsTemplate)
+    pollActiveDoricoDocument();
+
+  // Distinguish a real user save (`Saving document: <N> to <path>`) from
+  // Dorico's 5-minute File.AutoSave or Closing document session (Don't Save).
+  // AutoSave and close-without-save still receive the current identity so
+  // crash recovery works, but NEVER clear pending moves or overwrite last_*.
+  uint64_t currentRealSaveSeq = 0;
+  bool isRealUserSave = false;
+  if (!savingAsTemplate && !doricoLogTracker_.isAutoSaving()) {
+    if (!doricoLogTracker_.hasLogFile()) {
+      isRealUserSave = true; // Fallback when no Dorico log exists (tests/other hosts)
+    } else if (activeDoricoSessionId_.has_value()) {
+      currentRealSaveSeq =
+          doricoLogTracker_.realSaveSequenceForSession(*activeDoricoSessionId_);
+      isRealUserSave = currentRealSaveSeq > lastHandledRealSaveSeq_;
+    } else {
+      currentRealSaveSeq = doricoLogTracker_.totalRealSaveSequence();
+      isRealUserSave = currentRealSaveSeq > lastHandledRealSaveSeq_;
+    }
+  }
+
+  if (isRealUserSave && currentRealSaveSeq > lastHandledRealSaveSeq_)
+    lastHandledRealSaveSeq_ = currentRealSaveSeq;
+
   if (unresolvedProject_) {
     // The project's own setup isn't loaded: keep its identity and don't
     // commit Fiddle's current state under it.
@@ -1825,9 +1893,23 @@ void MainComponent::handleDoricoSaveRequest(uint64_t requestId) {
     saved->set_config_version("");
     saved->set_branch_id(unresolvedProject_->branchId);
     saved->set_version_id(unresolvedProject_->versionId);
+    saved->set_project_id(savingAsTemplate ? std::string() : activeDoricoProjectId_);
+    saved->set_omit_project_id(savingAsTemplate);
     if (server)
       server->sendToClient(response);
     return;
+  }
+
+  // If this save arrives while startup restore is still pending, do not mint
+  // an orphan projectId — echo whatever ID the waiting request carries.
+  std::string responseProjectId = activeDoricoProjectId_;
+  if (!savingAsTemplate && responseProjectId.empty()) {
+    if (pendingDoricoProject_) {
+      responseProjectId = pendingDoricoProject_->projectId;
+    } else if (projectRestoreReady_) {
+      (void)resolveConnectedDoricoProject({});
+      responseProjectId = activeDoricoProjectId_;
+    }
   }
 
   const bool saveSucceeded = !stateManager_.isDirty() || saveConfig();
@@ -1844,6 +1926,8 @@ void MainComponent::handleDoricoSaveRequest(uint64_t requestId) {
   saved->set_branch_id(currentBranchId_);
   saved->set_version_id(currentVersionId_);
   saved->set_config_version("");
+  saved->set_project_id(savingAsTemplate ? std::string() : responseProjectId);
+  saved->set_omit_project_id(savingAsTemplate);
 
   if (versionStore_ && !currentBranchId_.empty()) {
     if (const auto branch =
@@ -1856,12 +1940,27 @@ void MainComponent::handleDoricoSaveRequest(uint64_t requestId) {
   if (server)
     server->sendToClient(response);
 
-  if (success) {
-    // After answering Dorico: the project was saved with what is installed
-    // now, so the banner's list of changes no longer applies.
+  if (success && isRealUserSave) {
+    // After answering Dorico on a real user save: the project was saved with
+    // what is installed now, so the banner's list of changes no longer applies,
+    // and any pending branch/version move has now been persisted into .dorico.
     recordEnvironment(currentVersionId_);
-    if (const auto *changes = restoreReport_["changes"].getArray(); changes && !changes->isEmpty())
+    if (!activeDoricoProjectId_.empty()) {
+      if (auto *repo = db_.getDoricoProjectRepository()) {
+        repo->recordProjectState(activeDoricoProjectId_, currentBranchId_,
+                                 currentVersionId_, saved->config_name(),
+                                 /*clearPending=*/true);
+      }
+    }
+    preReassignmentRequest_.reset();
+    if (restoreReport_["kind"].toString() == "reassigned" ||
+        restoreReport_["kind"].toString() == "boundToCurrent") {
+      setRestoreReport({});
+    } else if (const auto *changes = restoreReport_["changes"].getArray();
+               changes && !changes->isEmpty()) {
       setRestoreReport(withoutChanges(restoreReport_));
+    }
+    pushDoricoProjects();
   }
 }
 
@@ -1890,8 +1989,11 @@ void MainComponent::pushConfigStatus() {
   cs->set_version_id(currentVersionId_);
 
   // Cache for immediate push on future client connections. The cache holds
-  // Fiddle's own identity: the echo below is for the connected project only.
+  // Fiddle's own identity ONLY (never a specific project's project_id): the
+  // fields below are for the currently connected project only.
   server->setCachedConfigStatus(msg);
+  if (!activeDoricoProjectId_.empty())
+    cs->set_project_id(activeDoricoProjectId_);
   if (unresolvedProject_) {
     // The project keeps its own identity until the user picks a setup.
     cs->set_config_name(unresolvedProject_->legacyBranchName);
@@ -2895,21 +2997,198 @@ bool MainComponent::checkoutBranchById(const versioning::BranchId &branchId) {
   return branch && loadStoredVersion(branch->second, branchId, true);
 }
 
+std::optional<DoricoProjectRecord>
+MainComponent::resolveConnectedDoricoProject(
+    const std::string &incomingProjectId) {
+  auto *repo = db_.getDoricoProjectRepository();
+  if (!repo)
+    return std::nullopt;
+
+  (void)doricoLogTracker_.poll();
+  const auto connectDoc = doricoLogTracker_.latestDocumentForConnect();
+  const uint64_t seq = doricoLogTracker_.activationSequence();
+  const bool logUnambiguous = doricoLogTracker_.isFreshlyCreatedDocument() ||
+                              doricoLogTracker_.openSessionCount() == 1;
+  const bool pathIsFresh =
+      connectDoc.has_value() && seq != lastConsumedLogActivationSeq_ &&
+      logUnambiguous;
+
+  // Only treat an incoming projectId as a stale template ID to discard when
+  // Dorico JUST created a new-from-template session (lastCreatedDocId_ set) AND
+  // the incoming ID does not already belong to a known saved project on disk.
+  // This prevents an unrelated open untitled score from ever throwing away a
+  // reconnecting saved project's ID (or duplicating an untitled score on restart).
+  bool incomingOwnsSavedPath = false;
+  if (!incomingProjectId.empty()) {
+    if (const auto existing = repo->findById(incomingProjectId);
+        existing && !existing->filePath.empty()) {
+      incomingOwnsSavedPath = true;
+    }
+  }
+  const bool dropIncomingForTemplate =
+      pathIsFresh && doricoLogTracker_.isFreshlyCreatedDocument() &&
+      connectDoc && connectDoc->isNewFromTemplate && !incomingOwnsSavedPath;
+
+  ProjectConnectionInput input;
+  input.incomingProjectId =
+      dropIncomingForTemplate ? std::string() : incomingProjectId;
+  input.pathIsFresh = pathIsFresh;
+  // Connect time never forks or renames a known projectId: async log lag
+  // (e.g. another score still logged as active) must not hijack an existing ID.
+  // Forking/renaming runs only on a confirmed same-session Saving document.
+  input.allowForkOrRename = false;
+  if (connectDoc && !dropIncomingForTemplate && !connectDoc->isNewFromTemplate) {
+    input.activeFilePath = connectDoc->filePath;
+    input.activeDisplayName = connectDoc->displayName;
+  }
+
+  const auto resolved = repo->resolveAndUpsertConnection(input);
+  activeDoricoProjectId_ = resolved.record.projectId;
+  if (connectDoc && pathIsFresh)
+    lastConsumedLogActivationSeq_ = seq;
+
+  // Bind the Dorico document session ID when this log session belongs to the
+  // connected project (either matching filePath, or a newly created untitled /
+  // template session so its first save populates filePath cleanly).
+  if (connectDoc &&
+      ((!resolved.record.filePath.empty() &&
+        connectDoc->filePath == resolved.record.filePath) ||
+       (pathIsFresh && resolved.record.filePath.empty() &&
+        connectDoc->filePath.empty()))) {
+    activeDoricoSessionId_ = connectDoc->sessionId;
+    lastHandledRealSaveSeq_ =
+        doricoLogTracker_.realSaveSequenceForSession(connectDoc->sessionId);
+  } else {
+    activeDoricoSessionId_.reset();
+    lastHandledRealSaveSeq_ = doricoLogTracker_.totalRealSaveSequence();
+  }
+
+  if (resolved.kind == ProjectConnectionResolution::Kind::ReboundByPath) {
+    pushLogMessage("<b>[Project]</b> Re-linked Dorico project by file path: " +
+                   juce::String(resolved.record.displayName));
+  }
+  return resolved.record;
+}
+
+void MainComponent::pollActiveDoricoDocument() {
+  if (!doricoConnected_ || activeDoricoProjectId_.empty())
+    return;
+  // Always poll, and never return early on poll()'s boolean return — another
+  // code path (e.g. handleDoricoSaveRequest or startup) may have already
+  // consumed the log bytes into doricoLogTracker_.
+  (void)doricoLogTracker_.poll();
+  auto *repo = db_.getDoricoProjectRepository();
+  if (!repo)
+    return;
+  const auto current = repo->findById(activeDoricoProjectId_);
+  if (!current)
+    return;
+
+  if (activeDoricoSessionId_.has_value()) {
+    // Watch ONLY the connected project's own Dorico document session.
+    // Opening or focusing a different reference score in Dorico changes
+    // activeDocId_, NOT this session's path, so it is safely ignored.
+    const auto sessionDoc =
+        doricoLogTracker_.documentForSession(*activeDoricoSessionId_);
+    if (!sessionDoc || sessionDoc->filePath.empty() ||
+        sessionDoc->filePath == current->filePath) {
+      return;
+    }
+
+    const bool wasUntitled = current->filePath.empty();
+    ProjectConnectionInput input;
+    input.incomingProjectId = activeDoricoProjectId_;
+    input.activeFilePath = sessionDoc->filePath;
+    input.activeDisplayName = sessionDoc->displayName;
+    input.pathIsFresh = true;
+    // First save of an untitled project fills in its missing path; Save As on
+    // an already-saved project forks/renames cleanly.
+    input.allowForkOrRename = !wasUntitled;
+
+    const auto prevId = activeDoricoProjectId_;
+    const auto resolved = repo->resolveAndUpsertConnection(input);
+    activeDoricoProjectId_ = resolved.record.projectId;
+    lastConsumedLogActivationSeq_ = doricoLogTracker_.activationSequence();
+
+    if (resolved.kind == ProjectConnectionResolution::Kind::ForkedCopy &&
+        resolved.record.projectId != prevId) {
+      pushLogMessage("<b>[Project]</b> Detected Save As (\"" +
+                     juce::String(resolved.record.displayName) +
+                     "\" from \"" + juce::String(resolved.forkedFromName) +
+                     "\"); assigned a new project ID");
+      repo->recordProjectState(resolved.record.projectId, currentBranchId_,
+                               currentVersionId_,
+                               branchNameOf(currentBranchId_).toStdString(),
+                               /*clearPending=*/false);
+      pushConfigStatus();
+    } else if (resolved.kind ==
+               ProjectConnectionResolution::Kind::RenamedExisting) {
+      pushLogMessage("<b>[Project]</b> Updated Dorico project path: " +
+                     juce::String(resolved.record.displayName));
+    }
+    pushDoricoProjects();
+    return;
+  }
+
+  // No session ID was bound at connect time (e.g. connect beat the log flush).
+  // Bind to a matching path or fill a missing path ONLY when the log session is
+  // unambiguous (freshly created session or sole open Dorico document).
+  const uint64_t seq = doricoLogTracker_.activationSequence();
+  if (seq == lastConsumedLogActivationSeq_)
+    return;
+  const auto doc = doricoLogTracker_.latestDocumentForConnect();
+  if (!doc || doc->filePath.empty() || doc->isNewFromTemplate)
+    return;
+  if (!current->filePath.empty()) {
+    if (current->filePath == doc->filePath) {
+      activeDoricoSessionId_ = doc->sessionId;
+      lastConsumedLogActivationSeq_ = seq;
+    }
+    return;
+  }
+  if (!doricoLogTracker_.isFreshlyCreatedDocument() &&
+      doricoLogTracker_.openSessionCount() != 1) {
+    return;
+  }
+
+  ProjectConnectionInput input;
+  input.incomingProjectId = activeDoricoProjectId_;
+  input.activeFilePath = doc->filePath;
+  input.activeDisplayName = doc->displayName;
+  input.pathIsFresh = true;
+  input.allowForkOrRename = false;
+  const auto resolved = repo->resolveAndUpsertConnection(input);
+  lastConsumedLogActivationSeq_ = seq;
+  if (resolved.record.filePath == doc->filePath) {
+    activeDoricoSessionId_ = doc->sessionId;
+    pushDoricoProjects();
+  }
+}
+
 void MainComponent::restoreDoricoProject(
     const std::string &legacyBranchName,
     const versioning::BranchId &savedBranchId,
-    const versioning::VersionId &savedVersionId) {
+    const versioning::VersionId &savedVersionId,
+    const std::string &projectId) {
   if (metronomeHealth_.reset())
     pushMetronomeStatus();
   if (!versionStore_ || !projectRestoreReady_) {
-    pendingDoricoProject_ =
-        DoricoProjectRequest{legacyBranchName, savedBranchId, savedVersionId};
+    pendingDoricoProject_ = DoricoProjectRequest{
+        legacyBranchName, savedBranchId, savedVersionId, projectId};
     return;
   }
-  const DoricoProjectRequest request{legacyBranchName, savedBranchId, savedVersionId};
+  const DoricoProjectRequest request{legacyBranchName, savedBranchId,
+                                     savedVersionId, projectId};
   unresolvedProject_.reset();
+  preReassignmentRequest_.reset();
+
+  const auto projectRecord = resolveConnectedDoricoProject(projectId);
+  const juce::String projectName =
+      projectRecord ? juce::String(projectRecord->displayName) : juce::String();
+  auto *projectRepo = db_.getDoricoProjectRepository();
 
   RestoreReportInput report;
+  report.projectName = projectName;
   report.savedBranchName = juce::String(legacyBranchName);
   const auto keepProjectIdentity = [&](RestoreOutcome outcome, const juce::String &error,
                                        bool retryAfterEdits = false) {
@@ -2928,14 +3207,184 @@ void MainComponent::restoreDoricoProject(
                    restoreReportText(built) + "</span>");
     setRestoreReport(built);
     pushConfigStatus();
+    pushDoricoProjects();
   };
+
+  // 1. Check for a pending branch/version move queued for this Dorico project.
+  if (projectRecord && projectRecord->hasPendingMove()) {
+    const auto resolvePending =
+        [this](const std::string &b, const std::string &v)
+            -> std::optional<std::pair<std::string, std::string>> {
+      auto t = versionStore_->resolveProjectRestoreTarget(b, v, "");
+      if (!t)
+        return std::nullopt;
+      return std::make_pair(t->branchId, t->versionId);
+    };
+    const auto isAncestorFn = [this](const std::string &anc,
+                                     const std::string &desc) {
+      return versionStore_->isAncestor(anc, desc);
+    };
+
+    auto eval = evaluatePendingMove(*projectRecord, savedBranchId, savedVersionId,
+                                    resolvePending, isAncestorFn);
+
+    if (eval.action == PendingMoveEvaluation::Action::SupersededByDescendant ||
+        eval.action == PendingMoveEvaluation::Action::StaleTarget) {
+      // Either the user already edited/saved a descendant in Fiddle after the
+      // move, or the target branch/version was deleted. Clear the pending move
+      // and fall through to normal resolution of the announced identity.
+      if (projectRepo && !activeDoricoProjectId_.empty())
+        projectRepo->clearPendingMove(activeDoricoProjectId_);
+    } else if (eval.action == PendingMoveEvaluation::Action::Apply ||
+               eval.action == PendingMoveEvaluation::Action::AlreadyOnTarget) {
+      // Derive the revert target from the project's saved .dorico identity:
+      // on a reconnect carrying the already-moved target, OR after reapplying
+      // a playback template (which announces an empty identity), read the
+      // original identity from projectRecord->last* instead of clobbering it.
+      const bool hasAnnouncedIdentity =
+          !legacyBranchName.empty() || !savedBranchId.empty() ||
+          !savedVersionId.empty();
+      const bool useStoredLastIdentity =
+          (eval.action == PendingMoveEvaluation::Action::AlreadyOnTarget ||
+           !hasAnnouncedIdentity) &&
+          (!projectRecord->lastBranchId.empty() ||
+           !projectRecord->lastVersionId.empty() ||
+           !projectRecord->savedBranchName.empty());
+      const DoricoProjectRequest revertCandidate =
+          useStoredLastIdentity
+              ? DoricoProjectRequest{projectRecord->savedBranchName,
+                                     projectRecord->lastBranchId,
+                                     projectRecord->lastVersionId,
+                                     activeDoricoProjectId_}
+              : request;
+      const bool originalExists =
+          (!revertCandidate.legacyBranchName.empty() ||
+           !revertCandidate.branchId.empty() ||
+           !revertCandidate.versionId.empty()) &&
+          (revertCandidate.branchId != eval.targetBranchId ||
+           revertCandidate.versionId != eval.targetVersionId) &&
+          versionStore_
+              ->resolveProjectRestoreTarget(revertCandidate.branchId,
+                                            revertCandidate.versionId,
+                                            revertCandidate.legacyBranchName)
+              .has_value();
+
+      if (eval.targetBranchId != currentBranchId_ ||
+          eval.targetVersionId != currentVersionId_) {
+        if (stateManager_.isDirty()) {
+          const auto versionBefore = currentVersionId_;
+          if (!saveConfig()) {
+            keepProjectIdentity(
+                RestoreOutcome::notSwitched,
+                "your unsaved Fiddle changes couldn't be saved first", true);
+            return;
+          }
+          if (currentVersionId_ != versionBefore)
+            report.savedEditsBranch = branchNameOf(currentBranchId_);
+          eval = evaluatePendingMove(*projectRecord, savedBranchId, savedVersionId,
+                                     resolvePending, isAncestorFn);
+          if (eval.action != PendingMoveEvaluation::Action::Apply &&
+              eval.action != PendingMoveEvaluation::Action::AlreadyOnTarget) {
+            if (projectRepo && !activeDoricoProjectId_.empty())
+              projectRepo->clearPendingMove(activeDoricoProjectId_);
+            // Fall through to normal restore below.
+          }
+        }
+      }
+
+      if (eval.action == PendingMoveEvaluation::Action::Apply ||
+          eval.action == PendingMoveEvaluation::Action::AlreadyOnTarget) {
+        if (eval.targetBranchId != currentBranchId_ ||
+            eval.targetVersionId != currentVersionId_) {
+          if (!loadStoredVersion(eval.targetVersionId, eval.targetBranchId,
+                                 true)) {
+            keepProjectIdentity(
+                RestoreOutcome::notSwitched,
+                "its reassigned version couldn't be loaded");
+            return;
+          }
+        }
+        if (originalExists)
+          preReassignmentRequest_ = revertCandidate;
+        if (eval.action == PendingMoveEvaluation::Action::Apply &&
+            hasAnnouncedIdentity && projectRepo &&
+            !activeDoricoProjectId_.empty()) {
+          // Record the saved identity the .dorico file still carries; keep
+          // pending_* intact until Dorico actually saves (or Fiddle saves a
+          // descendant). Skipped when announced identity is empty (e.g. after
+          // reapplying a playback template) so last_* is preserved.
+          projectRepo->recordProjectState(
+              activeDoricoProjectId_, savedBranchId, savedVersionId,
+              legacyBranchName, /*clearPending=*/false);
+        }
+
+        // Preserve the project's embedded template lines from its original saved
+        // version, and warn explicitly if the target version's chairs or bridge
+        // maps differ (even when the target template is globally installed).
+        const auto savedTemplate =
+            !revertCandidate.versionId.empty()
+                ? templateLinesForVersion(revertCandidate.versionId)
+                : std::nullopt;
+        projectTemplate_ = savedTemplate;
+        broadcastTemplateDirty();
+
+        report.outcome = RestoreOutcome::reassigned;
+        report.savedBranchName = juce::String(revertCandidate.legacyBranchName);
+        if (report.savedBranchName.isEmpty() && !revertCandidate.branchId.empty())
+          report.savedBranchName = branchNameOf(revertCandidate.branchId);
+        report.branchName = branchNameOf(eval.targetBranchId);
+        report.canRevertReassignment = originalExists;
+        report.changes = environmentChangesSince(eval.targetVersionId);
+        if (savedTemplate && *savedTemplate != chairTemplateLines()) {
+          report.changes.push_back(
+              "Chairs or bridge maps changed from this project's saved setup — "
+              "reapply Fiddle's playback template in Dorico.");
+        }
+        const auto built = buildRestoreReport(report);
+        pushLogMessage("<b>[Project]</b> " + restoreReportText(built));
+        setRestoreReport(built);
+        pushConfigStatus();
+        pushDoricoProjects();
+        return;
+      }
+    }
+  }
+
+  // 2. Brand-new Dorico project (no saved Fiddle branch/version yet).
+  if (legacyBranchName.empty() && savedBranchId.empty() &&
+      savedVersionId.empty()) {
+    if (projectRepo && !activeDoricoProjectId_.empty() &&
+        !currentVersionId_.empty()) {
+      projectRepo->recordProjectState(
+          activeDoricoProjectId_, currentBranchId_, currentVersionId_,
+          branchNameOf(currentBranchId_).toStdString(), /*clearPending=*/false);
+    }
+    pushConfigStatus();
+    pushDoricoProjects();
+    return;
+  }
 
   auto target = versionStore_->resolveProjectRestoreTarget(
       savedBranchId, savedVersionId, legacyBranchName);
   if (!target) {
+    if (projectRepo && !activeDoricoProjectId_.empty()) {
+      projectRepo->recordProjectState(activeDoricoProjectId_, savedBranchId,
+                                      savedVersionId, legacyBranchName,
+                                      /*clearPending=*/false);
+    }
     keepProjectIdentity(RestoreOutcome::notFound, {});
     return;
   }
+
+  const auto recordConnectedTarget = [&](const versioning::ProjectRestoreTarget &t) {
+    if (projectRepo && !activeDoricoProjectId_.empty()) {
+      const auto resolvedName = branchNameOf(t.branchId).toStdString();
+      projectRepo->recordProjectState(
+          activeDoricoProjectId_, t.branchId, t.versionId,
+          resolvedName.empty() ? legacyBranchName : resolvedName,
+          /*clearPending=*/false);
+    }
+  };
 
   if (target->branchId == currentBranchId_ &&
       target->versionId == currentVersionId_) {
@@ -2970,7 +3419,9 @@ void MainComponent::restoreDoricoProject(
                            ? templateLinesForVersion(target->versionId)
                            : std::nullopt;
     broadcastTemplateDirty();
+    recordConnectedTarget(*target);
     pushConfigStatus();
+    pushDoricoProjects();
     return;
   }
 
@@ -3006,6 +3457,7 @@ void MainComponent::restoreDoricoProject(
     broadcastTemplateDirty();
     report.changes = environmentChangesSince(target->versionId);
   }
+  recordConnectedTarget(*target);
   report.outcome = target->match == versioning::ProjectRestoreTarget::Match::ExactVersion
                        ? RestoreOutcome::exact
                    : target->match == versioning::ProjectRestoreTarget::Match::BranchId
@@ -3015,6 +3467,36 @@ void MainComponent::restoreDoricoProject(
   const auto built = buildRestoreReport(report);
   pushLogMessage("<b>[Project]</b> " + restoreReportText(built));
   setRestoreReport(built);
+  pushConfigStatus();
+  pushDoricoProjects();
+}
+
+void MainComponent::revertProjectReassignment() {
+  if (!preReassignmentRequest_)
+    return;
+  const auto original = *preReassignmentRequest_;
+  preReassignmentRequest_.reset();
+  if (auto *repo = db_.getDoricoProjectRepository();
+      repo && !activeDoricoProjectId_.empty()) {
+    repo->clearPendingMove(activeDoricoProjectId_);
+  }
+  restoreDoricoProject(original.legacyBranchName, original.branchId,
+                       original.versionId, activeDoricoProjectId_);
+}
+
+void MainComponent::noteUserChoseSetupForConnectedProject() {
+  if (!doricoConnected_ || activeDoricoProjectId_.empty())
+    return;
+  preReassignmentRequest_.reset();
+  if (auto *repo = db_.getDoricoProjectRepository()) {
+    if (auto rec = repo->findById(activeDoricoProjectId_);
+        rec && rec->hasPendingMove()) {
+      repo->clearPendingMove(activeDoricoProjectId_);
+    }
+  }
+  if (restoreReport_["kind"].toString() == "reassigned")
+    setRestoreReport({});
+  pushDoricoProjects();
 }
 
 juce::String MainComponent::changesKey(const versioning::VersionId &versionId,
@@ -3036,10 +3518,12 @@ void MainComponent::bindUnresolvedProject() {
     // A later choice while the "now uses" banner is up keeps it accurate.
     if (restoreReport_["kind"].toString() == "boundToCurrent")
       setRestoreReport(boundToCurrentReport(branchNameOf(currentBranchId_)));
+    noteUserChoseSetupForConnectedProject();
     return;
   }
   unresolvedProject_.reset();
   setRestoreReport(boundToCurrentReport(branchNameOf(currentBranchId_)));
+  noteUserChoseSetupForConnectedProject();
   pushConfigStatus();
 }
 
@@ -3905,6 +4389,9 @@ void MainComponent::timerCallback() {
       broadcastMessage("setHeartbeat", val);
     });
   }
+  if (doricoConnected_ && ++doricoLogPollCounter_ % 100 == 0) { // Every ~2 seconds
+    pollActiveDoricoDocument();
+  }
 
   // Poll hosted VST plug-in parameters every ~2s (100 × 20ms).
   // Many VST3 plug-ins (e.g. Vienna Synchron Player) don't consistently fire
@@ -4212,6 +4699,32 @@ void MainComponent::pushDagHistory() {
   }
 
   broadcastMessage("setDagHistory", juce::var(arr));
+}
+
+void MainComponent::pushDoricoProjects() {
+  auto *payload = new juce::DynamicObject();
+  payload->setProperty("activeProjectId", juce::String(activeDoricoProjectId_));
+  payload->setProperty("connected", doricoConnected_);
+
+  juce::Array<juce::var> list;
+  if (auto *repo = db_.getDoricoProjectRepository()) {
+    for (const auto &rec : repo->listAll()) {
+      auto *item = new juce::DynamicObject();
+      item->setProperty("projectId", juce::String(rec.projectId));
+      item->setProperty("displayName", juce::String(rec.displayName));
+      item->setProperty("nameIsCustom", rec.nameIsCustom);
+      item->setProperty("filePath", juce::String(rec.filePath));
+      item->setProperty("lastBranchId", juce::String(rec.lastBranchId));
+      item->setProperty("lastVersionId", juce::String(rec.lastVersionId));
+      item->setProperty("savedBranchName", juce::String(rec.savedBranchName));
+      item->setProperty("pendingBranchId", juce::String(rec.pendingBranchId));
+      item->setProperty("pendingVersionId", juce::String(rec.pendingVersionId));
+      item->setProperty("lastSeenAt", juce::String(rec.lastSeenAt));
+      list.add(juce::var(item));
+    }
+  }
+  payload->setProperty("projects", juce::var(list));
+  broadcastMessage("setDoricoProjects", juce::var(payload));
 }
 
 void MainComponent::pushCurrentVersion() {
@@ -4868,6 +5381,7 @@ void MainComponent::setupJsHandlers() {
         pushDagHistory();
         pushBranches();
         pushCurrentVersion();
+        pushDoricoProjects();
       });
     }
 
@@ -4875,6 +5389,7 @@ void MainComponent::setupJsHandlers() {
     if (!isHistoryWindow) {
       pushBranches();
       pushCurrentVersion();
+      pushDoricoProjects();
       if (!startupPluginPumpStarted_ && !startupPluginQueue_.empty()) {
         const uint64_t queueGen = startupPluginQueueGeneration_;
         juce::Component::SafePointer<MainComponent> safeThis(this);
@@ -6307,7 +6822,208 @@ void MainComponent::setupJsHandlers() {
     safeCallAsync([this]() {
       if (!unresolvedProject_) return;
       const auto request = *unresolvedProject_;
-      restoreDoricoProject(request.legacyBranchName, request.branchId, request.versionId);
+      restoreDoricoProject(request.legacyBranchName, request.branchId,
+                           request.versionId, request.projectId);
+    });
+  });
+  // Undo a pending Fiddle move applied when the Dorico project opened.
+  jsRouter_.registerHandler("revertProjectReassignment", [this](const juce::var &) {
+    safeCallAsync([this]() { revertProjectReassignment(); });
+  });
+  jsRouter_.registerHandler("requestDoricoProjects", [this](const juce::var &) {
+    safeCallAsync([this]() { pushDoricoProjects(); });
+  });
+  jsRouter_.registerHandler("moveDoricoProjects", [this](const juce::var &payload) {
+    juce::Array<juce::var> args;
+    if (payload.isArray())
+      args = *payload.getArray();
+    std::vector<std::string> projectIds;
+    if (args.size() >= 1 && args[0].isArray()) {
+      for (const auto &v : *args[0].getArray()) {
+        const auto id = v.toString().toStdString();
+        if (!id.empty())
+          projectIds.push_back(id);
+      }
+    }
+    const std::string targetBranchId =
+        args.size() >= 2 ? args[1].toString().toStdString() : std::string();
+    const std::string targetVersionId =
+        args.size() >= 3 ? args[2].toString().toStdString() : std::string();
+
+    safeCallAsync([this, projectIds, targetBranchId, targetVersionId]() {
+      const auto sendResult = [this](bool ok, const juce::String &message) {
+        auto *res = new juce::DynamicObject();
+        res->setProperty("ok", ok);
+        res->setProperty("message", message);
+        broadcastMessage("doricoProjectsActionResult", juce::var(res));
+      };
+      auto *repo = db_.getDoricoProjectRepository();
+      if (!repo || !versionStore_) {
+        sendResult(false, "Project database unavailable");
+        return;
+      }
+      if (projectIds.empty() || targetBranchId.empty()) {
+        sendResult(false, "Select at least one Dorico project and a target branch");
+        return;
+      }
+      const auto resolvedTarget = versionStore_->resolveProjectRestoreTarget(
+          targetBranchId, targetVersionId, "");
+      if (!resolvedTarget) {
+        sendResult(false, "Target branch or version no longer exists");
+        return;
+      }
+
+      // Queue pending move for all selected projects first.
+      if (!repo->setPendingMove(projectIds, targetBranchId, targetVersionId)) {
+        sendResult(false, "Could not save project move");
+        return;
+      }
+
+      // If the currently connected Dorico project is among them, apply right away.
+      bool switchedLive = false;
+      bool liveSwitchFailed = false;
+      const bool includesActive =
+          doricoConnected_ && !activeDoricoProjectId_.empty() &&
+          std::find(projectIds.begin(), projectIds.end(), activeDoricoProjectId_) !=
+              projectIds.end();
+      if (includesActive) {
+        const auto activeBefore = repo->findById(activeDoricoProjectId_);
+        const bool dirtyOk = !stateManager_.isDirty() || saveConfig();
+        const auto liveTarget =
+            dirtyOk ? versionStore_->resolveProjectRestoreTarget(
+                          targetBranchId, targetVersionId, "")
+                    : std::nullopt;
+        if (liveTarget && loadStoredVersion(liveTarget->versionId,
+                                            liveTarget->branchId, true)) {
+          switchedLive = true;
+          unresolvedProject_.reset();
+          pushConfigStatus();
+          RestoreReportInput report;
+          report.outcome = RestoreOutcome::reassigned;
+          std::optional<PlaybackTemplateRecord::Lines> savedTemplate;
+          if (activeBefore) {
+            report.projectName = juce::String(activeBefore->displayName);
+            report.savedBranchName = juce::String(activeBefore->savedBranchName);
+            if (report.savedBranchName.isEmpty() && !activeBefore->lastBranchId.empty())
+              report.savedBranchName = branchNameOf(activeBefore->lastBranchId);
+            const bool originalExists =
+                (!activeBefore->lastBranchId.empty() ||
+                 !activeBefore->lastVersionId.empty() ||
+                 !activeBefore->savedBranchName.empty()) &&
+                (activeBefore->lastBranchId != liveTarget->branchId ||
+                 activeBefore->lastVersionId != liveTarget->versionId) &&
+                versionStore_
+                    ->resolveProjectRestoreTarget(activeBefore->lastBranchId,
+                                                  activeBefore->lastVersionId,
+                                                  activeBefore->savedBranchName)
+                    .has_value();
+            if (originalExists) {
+              preReassignmentRequest_ = DoricoProjectRequest{
+                  activeBefore->savedBranchName, activeBefore->lastBranchId,
+                  activeBefore->lastVersionId, activeDoricoProjectId_};
+              report.canRevertReassignment = true;
+            }
+            if (!activeBefore->lastVersionId.empty())
+              savedTemplate = templateLinesForVersion(activeBefore->lastVersionId);
+          }
+          projectTemplate_ = savedTemplate;
+          broadcastTemplateDirty();
+          report.branchName = branchNameOf(liveTarget->branchId);
+          report.changes = environmentChangesSince(liveTarget->versionId);
+          if (savedTemplate && *savedTemplate != chairTemplateLines()) {
+            report.changes.push_back(
+                "Chairs or bridge maps changed from this project's saved setup — "
+                "reapply Fiddle's playback template in Dorico.");
+          }
+          setRestoreReport(buildRestoreReport(report));
+        } else {
+          liveSwitchFailed = true;
+        }
+      }
+
+      pushDoricoProjects();
+      const auto targetLabel = branchNameOf(resolvedTarget->branchId);
+      const auto count = static_cast<int>(projectIds.size());
+      juce::String msg =
+          count == 1 ? "Queued move for 1 Dorico project to \"" + targetLabel + "\""
+                     : "Queued move for " + juce::String(count) +
+                           " Dorico projects to \"" + targetLabel + "\"";
+      if (switchedLive && count == 1)
+        msg = "Switched connected project to \"" + targetLabel +
+              "\" (save in Dorico to persist)";
+      else if (switchedLive)
+        msg += " (switched connected project immediately)";
+      else if (liveSwitchFailed)
+        msg += " (connected project will switch on next open)";
+      sendResult(true, msg);
+    });
+  });
+  jsRouter_.registerHandler("cancelDoricoProjectMove", [this](const juce::var &payload) {
+    juce::Array<juce::var> args;
+    if (payload.isArray())
+      args = *payload.getArray();
+    const std::string projectId =
+        args.size() >= 1 ? args[0].toString().toStdString() : std::string();
+    safeCallAsync([this, projectId]() {
+      if (auto *repo = db_.getDoricoProjectRepository(); repo && !projectId.empty()) {
+        if (doricoConnected_ && projectId == activeDoricoProjectId_) {
+          if (preReassignmentRequest_) {
+            revertProjectReassignment();
+            return;
+          }
+          repo->clearPendingMove(projectId);
+          if (restoreReport_["kind"].toString() == "reassigned")
+            setRestoreReport({});
+          pushDoricoProjects();
+          auto *res = new juce::DynamicObject();
+          res->setProperty("ok", true);
+          res->setProperty("message",
+                           "Cancelled queued move (the currently loaded setup stays active until you switch)");
+          broadcastMessage("doricoProjectsActionResult", juce::var(res));
+          return;
+        }
+        repo->clearPendingMove(projectId);
+        pushDoricoProjects();
+      }
+    });
+  });
+  jsRouter_.registerHandler("renameDoricoProject", [this](const juce::var &payload) {
+    juce::Array<juce::var> args;
+    if (payload.isArray())
+      args = *payload.getArray();
+    const std::string projectId =
+        args.size() >= 1 ? args[0].toString().toStdString() : std::string();
+    const std::string newName =
+        args.size() >= 2 ? args[1].toString().trim().toStdString() : std::string();
+    safeCallAsync([this, projectId, newName]() {
+      if (auto *repo = db_.getDoricoProjectRepository();
+          repo && !projectId.empty() && !newName.empty()) {
+        repo->rename(projectId, newName);
+        pushDoricoProjects();
+      }
+    });
+  });
+  jsRouter_.registerHandler("forgetDoricoProject", [this](const juce::var &payload) {
+    juce::Array<juce::var> args;
+    if (payload.isArray())
+      args = *payload.getArray();
+    const std::string projectId =
+        args.size() >= 1 ? args[0].toString().toStdString() : std::string();
+    safeCallAsync([this, projectId]() {
+      auto *res = new juce::DynamicObject();
+      if (doricoConnected_ && projectId == activeDoricoProjectId_) {
+        res->setProperty("ok", false);
+        res->setProperty("message", "Close the project in Dorico before forgetting it");
+        broadcastMessage("doricoProjectsActionResult", juce::var(res));
+        return;
+      }
+      if (auto *repo = db_.getDoricoProjectRepository(); repo && !projectId.empty()) {
+        const bool ok = repo->remove(projectId);
+        pushDoricoProjects();
+        res->setProperty("ok", ok);
+        res->setProperty("message", ok ? "Project removed from list" : "Could not remove project");
+        broadcastMessage("doricoProjectsActionResult", juce::var(res));
+      }
     });
   });
   jsRouter_.registerHandler("dismissConnectionWarning", [this](
@@ -6473,6 +7189,7 @@ void MainComponent::setupJsHandlers() {
             loadStoredVersion(result.newHeadId, targetBranchId, true);
           pushBranches();
           pushDagHistory();
+          pushDoricoProjects();
         }
         broadcastMessage("mergeResult", juce::var(obj));
       });
@@ -6508,8 +7225,11 @@ void MainComponent::setupJsHandlers() {
               checkoutBranchById(survivor);
             }
           }
+          if (auto *repo = db_.getDoricoProjectRepository())
+            repo->handleVersionDeleted(versionHash, result.deletedBranchId);
           pushBranches();
           pushDagHistory();
+          pushDoricoProjects();
         }
         broadcastMessage("deleteResult", juce::var(obj));
       });

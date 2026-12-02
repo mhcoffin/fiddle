@@ -382,6 +382,8 @@ void TcpRelay::receiveMessages() {
           configVersion_ = cs.config_version();
           branchId_ = cs.branch_id();
           versionId_ = cs.version_id();
+          if (!cs.project_id().empty())
+            projectId_ = cs.project_id();
         }
         configDirty_.store(cs.dirty(), std::memory_order_release);
         configChanged_.store(true, std::memory_order_relaxed);
@@ -395,6 +397,8 @@ void TcpRelay::receiveMessages() {
           saveResponse_.configVersion = response.config_version();
           saveResponse_.branchId = response.branch_id();
           saveResponse_.versionId = response.version_id();
+          saveResponse_.projectId = response.project_id();
+          saveResponse_.omitProjectId = response.omit_project_id();
           saveResponse_.error = response.error();
           if (response.success())
             configDirty_.store(false, std::memory_order_release);

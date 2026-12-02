@@ -5989,6 +5989,43 @@ void testBranchSwitchReusesUnchangedPluginsAndAppliesStateInPlace() {
   REQUIRE(f.mixer.getStrip(ids[0])->audioEngine().snapshot("strip-pre").has_value());
 }
 
+void testDoricoProjectPersistenceAcrossReopen() {
+  Sandbox box;
+  const auto dbFile = box.directory.getChildFile("fiddle.db");
+  {
+    fiddle::FiddleDatabase db;
+    REQUIRE(db.open(dbFile));
+    auto *repo = db.getDoricoProjectRepository();
+    REQUIRE(repo != nullptr);
+    fiddle::DoricoProjectRecord rec;
+    rec.projectId = "proj-persist-1";
+    rec.displayName = "clarinet-trio";
+    rec.filePath = "/Users/mhc/Documents/Dorico Projects/clarinet-trio.dorico";
+    rec.lastBranchId = "branch-1";
+    rec.lastVersionId = "ver-1";
+    rec.savedBranchName = "Main";
+    REQUIRE(repo->upsert(rec));
+    REQUIRE(repo->setPendingMove({"proj-persist-1"}, "branch-2", ""));
+    REQUIRE(repo->rename("proj-persist-1", "Clarinet Trio (Final)"));
+  }
+  {
+    fiddle::FiddleDatabase reopened;
+    REQUIRE(reopened.open(dbFile));
+    auto *repo = reopened.getDoricoProjectRepository();
+    REQUIRE(repo != nullptr);
+    const auto found = repo->findById("proj-persist-1");
+    REQUIRE(found.has_value());
+    REQUIRE(found->displayName == "Clarinet Trio (Final)");
+    REQUIRE(found->nameIsCustom);
+    REQUIRE(found->filePath ==
+            "/Users/mhc/Documents/Dorico Projects/clarinet-trio.dorico");
+    REQUIRE(found->lastBranchId == "branch-1");
+    REQUIRE(found->lastVersionId == "ver-1");
+    REQUIRE(found->pendingBranchId == "branch-2");
+    REQUIRE(found->pendingVersionId.empty());
+  }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -6087,5 +6124,6 @@ int main(int argc, char **argv) {
   run("undo disposal retains in-flight graphs without re-preparing", testUndoRetainsInFlightGraph);
   run("concurrent MIDI, expression-map edits and inspector snapshots", testConcurrentMidiInspectorChanges);
   run("Dorico instrument browser cache round-trip and fingerprint validation", testDoricoInstrumentBrowserCacheRoundTrip);
+  run("Dorico project associations and pending moves survive database reopen", testDoricoProjectPersistenceAcrossReopen);
   return failed == 0 ? 0 : 1;
 }

@@ -2,11 +2,29 @@
     import { onMount } from "svelte";
     import { dispatchCpp, onFromCpp } from "./ipc.js";
     import { historicalSaveNotice } from "./projectSaveUi.js";
+    import {
+        deleteImpactSummary,
+        formatProjectLabel,
+        projectsByVersion,
+    } from "./doricoProjects.js";
 
     let rawVersions = $state([]);
     let layoutNodes = $state([]);
     let edges = $state([]);
     let branches = $state([]);
+    let doricoProjects = $state([]);
+    let activeDoricoProjectId = $state("");
+    let doricoConnected = $state(false);
+    let projectsDrawerOpen = $state(false);
+    let highlightedProjectId = $state("");
+    let selectedProjectIds = $state(new Set());
+    let bulkMoveBranchId = $state("");
+    let editingProjectId = $state("");
+    let editingProjectName = $state("");
+
+    // Context-menu "Move Dorico projects here…" state
+    let movePromptSelected = $state(new Set());
+    let movePromptUseBranchHead = $state(true);
 
     const ROW_HEIGHT = 40;
     const LANE_WIDTH = 20;
@@ -27,6 +45,21 @@
 
     /** Set of version hashes that are currently branch heads */
     let headHashes = $derived(new Set(branches.map((b) => b.headHash)));
+
+    /** Map from version hash -> { current: Project[], pending: Project[] } */
+    let projectMapByVersion = $derived(
+        projectsByVersion(doricoProjects, branches),
+    );
+
+    let pendingMoveCount = $derived(
+        doricoProjects.filter((p) => Boolean(p.pendingBranchId)).length,
+    );
+
+    let deleteImpact = $derived(
+        subPrompt === "delete" && promptNode
+            ? deleteImpactSummary(promptNode.hash, doricoProjects, branches)
+            : { savedHere: [], pendingHere: [], totalAffected: 0 },
+    );
 
     /**
      * Map from version hash → number of children that reference it as a parent.
@@ -73,6 +106,8 @@
         promptNode = null;
         newBranchName = "";
         mergeTargetId = "";
+        movePromptSelected = new Set();
+        movePromptUseBranchHead = true;
     }
 
     /** @param {MouseEvent} e @param {any} node */
@@ -135,6 +170,90 @@
         closeContextMenu();
     }
 
+    function openMoveProjectsPrompt(node) {
+        subPrompt = "moveProjects";
+        promptNode = node;
+        movePromptSelected = new Set();
+        movePromptUseBranchHead = headHashes.has(node.hash);
+    }
+
+    function toggleMovePromptProject(projectId) {
+        const next = new Set(movePromptSelected);
+        if (next.has(projectId)) next.delete(projectId);
+        else next.add(projectId);
+        movePromptSelected = next;
+    }
+
+    function submitMoveProjectsFromMenu() {
+        if (!promptNode || movePromptSelected.size === 0) return;
+        const targetVersionId =
+            movePromptUseBranchHead && headHashes.has(promptNode.hash)
+                ? ""
+                : promptNode.hash;
+        dispatchCpp(
+            "moveDoricoProjects",
+            Array.from(movePromptSelected),
+            promptNode.branchId,
+            targetVersionId,
+        );
+        closeContextMenu();
+    }
+
+    function focusProjectInDrawer(projectId) {
+        projectsDrawerOpen = true;
+        highlightedProjectId = projectId;
+        setTimeout(() => {
+            if (highlightedProjectId === projectId) highlightedProjectId = "";
+        }, 2500);
+    }
+
+    function toggleProjectSelection(projectId) {
+        const next = new Set(selectedProjectIds);
+        if (next.has(projectId)) next.delete(projectId);
+        else next.add(projectId);
+        selectedProjectIds = next;
+    }
+
+    function toggleSelectAllProjects() {
+        if (selectedProjectIds.size === doricoProjects.length) {
+            selectedProjectIds = new Set();
+        } else {
+            selectedProjectIds = new Set(
+                doricoProjects.map((p) => p.projectId),
+            );
+        }
+    }
+
+    function submitBulkMove() {
+        if (selectedProjectIds.size === 0 || !bulkMoveBranchId) return;
+        dispatchCpp(
+            "moveDoricoProjects",
+            Array.from(selectedProjectIds),
+            bulkMoveBranchId,
+            "",
+        );
+        selectedProjectIds = new Set();
+    }
+
+    function startRenameProject(project) {
+        editingProjectId = project.projectId;
+        editingProjectName = formatProjectLabel(project);
+    }
+
+    function commitRenameProject() {
+        const name = editingProjectName.trim();
+        if (editingProjectId && name) {
+            dispatchCpp("renameDoricoProject", editingProjectId, name);
+        }
+        editingProjectId = "";
+        editingProjectName = "";
+    }
+
+    function cancelRenameProject() {
+        editingProjectId = "";
+        editingProjectName = "";
+    }
+
     // ── C++ → JS handlers ──────────────────────────────────────────
 
     onFromCpp("setDagHistory", (data) => {
@@ -149,8 +268,32 @@
     onFromCpp("setBranches", (data) => {
         try {
             branches = data;
+            if (!bulkMoveBranchId && Array.isArray(data) && data.length > 0) {
+                bulkMoveBranchId = data[0].id;
+            }
         } catch (e) {
             console.error("[Versions] setBranches error:", e);
+        }
+    });
+
+    onFromCpp("setDoricoProjects", (data) => {
+        if (data && typeof data === "object") {
+            doricoProjects = Array.isArray(data.projects) ? data.projects : [];
+            activeDoricoProjectId = data.activeProjectId || "";
+            doricoConnected = Boolean(data.connected);
+            const validIds = new Set(doricoProjects.map((p) => p.projectId));
+            const pruned = new Set(
+                [...selectedProjectIds].filter((id) => validIds.has(id)),
+            );
+            if (pruned.size !== selectedProjectIds.size) {
+                selectedProjectIds = pruned;
+            }
+        }
+    });
+
+    onFromCpp("doricoProjectsActionResult", (data) => {
+        if (data && typeof data === "object") {
+            showBanner(Boolean(data.ok), data.message || "");
         }
     });
 
@@ -182,6 +325,7 @@
 
     onMount(() => {
         dispatchCpp("requestBranches");
+        dispatchCpp("requestDoricoProjects");
     });
 
     // ── Layout helpers ─────────────────────────────────────────────
@@ -410,7 +554,164 @@
 <div class="version-history-container">
     <div class="toolbar">
         <h2>Version History</h2>
+        <div class="toolbar-actions">
+            <button
+                type="button"
+                class="projects-toggle-btn"
+                class:active={projectsDrawerOpen}
+                onclick={() => (projectsDrawerOpen = !projectsDrawerOpen)}
+            >
+                Dorico Projects ({doricoProjects.length})
+                {#if pendingMoveCount > 0}
+                    <span class="pending-count-badge" title="{pendingMoveCount} queued move(s)">
+                        {pendingMoveCount} pending
+                    </span>
+                {/if}
+            </button>
+        </div>
     </div>
+
+    {#if projectsDrawerOpen}
+        <div class="projects-drawer">
+            <div class="projects-drawer-header">
+                <div class="projects-drawer-title">
+                    <strong>Known Dorico Projects</strong>
+                    <span class="projects-drawer-hint">
+                        Moves apply the next time each project opens in Dorico (or immediately if currently connected).
+                    </span>
+                </div>
+                {#if doricoProjects.length > 0}
+                    <div class="bulk-move-bar">
+                        <label class="select-all-label">
+                            <input
+                                type="checkbox"
+                                checked={selectedProjectIds.size === doricoProjects.length && doricoProjects.length > 0}
+                                onchange={toggleSelectAllProjects}
+                            />
+                            All
+                        </label>
+                        <select
+                            class="bulk-branch-select"
+                            bind:value={bulkMoveBranchId}
+                            aria-label="Target branch for selected Dorico projects"
+                        >
+                            {#each branches as b}
+                                <option value={b.id}>{b.name} (HEAD)</option>
+                            {/each}
+                        </select>
+                        <button
+                            type="button"
+                            class="sub-btn sub-btn-ok"
+                            disabled={selectedProjectIds.size === 0 || !bulkMoveBranchId}
+                            onclick={submitBulkMove}
+                        >
+                            Move {selectedProjectIds.size > 0 ? selectedProjectIds.size : ""} to branch
+                        </button>
+                    </div>
+                {/if}
+            </div>
+
+            {#if doricoProjects.length === 0}
+                <div class="projects-empty">
+                    No Dorico projects recorded yet. Projects appear here automatically as they connect to Fiddle.
+                </div>
+            {:else}
+                <div class="projects-list">
+                    {#each doricoProjects as project (project.projectId)}
+                        {@const isLive = doricoConnected && project.projectId === activeDoricoProjectId}
+                        <div
+                            class="project-row"
+                            class:project-row-live={isLive}
+                            class:project-row-highlighted={project.projectId === highlightedProjectId}
+                        >
+                            <input
+                                type="checkbox"
+                                checked={selectedProjectIds.has(project.projectId)}
+                                onchange={() => toggleProjectSelection(project.projectId)}
+                                aria-label="Select {formatProjectLabel(project)}"
+                            />
+                            <div class="project-main">
+                                <div class="project-name-line">
+                                    {#if isLive}
+                                        <span class="live-dot" title="Currently connected in Dorico"></span>
+                                    {/if}
+                                    {#if editingProjectId === project.projectId}
+                                        <!-- svelte-ignore a11y_autofocus -->
+                                        <input
+                                            class="project-rename-input"
+                                            type="text"
+                                            bind:value={editingProjectName}
+                                            autofocus
+                                            onblur={commitRenameProject}
+                                            onkeydown={(e) => {
+                                                if (e.key === "Enter") commitRenameProject();
+                                                if (e.key === "Escape") cancelRenameProject();
+                                            }}
+                                        />
+                                    {:else}
+                                        <span
+                                            class="project-name"
+                                            ondblclick={() => startRenameProject(project)}
+                                            title={project.filePath || "Double-click to rename"}
+                                        >
+                                            {formatProjectLabel(project)}
+                                        </span>
+                                    {/if}
+                                    {#if project.lastBranchId}
+                                        <span class="project-branch-tag">
+                                            {getBranchName(project.lastBranchId)}
+                                            {#if project.lastVersionId}
+                                                <span class="project-short-hash">{project.lastVersionId.slice(0, 7)}</span>
+                                            {/if}
+                                        </span>
+                                    {:else if project.savedBranchName}
+                                        <span class="project-branch-tag">{project.savedBranchName}</span>
+                                    {/if}
+                                    {#if project.pendingBranchId}
+                                        <span class="project-pending-tag">
+                                            → {getBranchName(project.pendingBranchId)}{project.pendingVersionId ? ` (${project.pendingVersionId.slice(0, 7)})` : " (HEAD)"}
+                                            <button
+                                                type="button"
+                                                class="inline-link-btn"
+                                                onclick={() => dispatchCpp("cancelDoricoProjectMove", project.projectId)}
+                                                title="Cancel queued move"
+                                            >
+                                                ×
+                                            </button>
+                                        </span>
+                                    {/if}
+                                </div>
+                                {#if project.filePath}
+                                    <div class="project-path" title={project.filePath}>{project.filePath}</div>
+                                {/if}
+                            </div>
+                            <div class="project-meta">
+                                <span class="project-seen" title="Last seen">{formatTimestamp(project.lastSeenAt)}</span>
+                                <button
+                                    type="button"
+                                    class="row-action-btn"
+                                    onclick={() => startRenameProject(project)}
+                                    title="Rename display label"
+                                >
+                                    Rename
+                                </button>
+                                {#if !isLive}
+                                    <button
+                                        type="button"
+                                        class="row-action-btn row-action-danger"
+                                        onclick={() => dispatchCpp("forgetDoricoProject", project.projectId)}
+                                        title="Remove from Fiddle's project list"
+                                    >
+                                        Forget
+                                    </button>
+                                {/if}
+                            </div>
+                        </div>
+                    {/each}
+                </div>
+            {/if}
+        </div>
+    {/if}
 
     <!-- Detached HEAD warning banner -->
     {#if isDetachedHead}
@@ -511,6 +812,44 @@
                                 {#if node.hash === currentVersionId}
                                     <span class="current-badge">● loaded</span>
                                 {/if}
+                                {#if projectMapByVersion.get(node.hash)}
+                                    {@const verProjects = projectMapByVersion.get(node.hash)}
+                                    <div class="node-projects">
+                                        {#each verProjects.current as proj (proj.projectId)}
+                                            {@const live = doricoConnected && proj.projectId === activeDoricoProjectId}
+                                            <button
+                                                type="button"
+                                                class="project-pill"
+                                                class:project-pill-live={live}
+                                                onclick={(e) => {
+                                                    e.stopPropagation();
+                                                    focusProjectInDrawer(proj.projectId);
+                                                }}
+                                                title={proj.filePath
+                                                    ? `Dorico project: ${proj.filePath}`
+                                                    : `Dorico project: ${formatProjectLabel(proj)}`}
+                                            >
+                                                {#if live}
+                                                    <span class="pill-live-dot" aria-hidden="true"></span>
+                                                {/if}
+                                                {formatProjectLabel(proj)}
+                                            </button>
+                                        {/each}
+                                        {#each verProjects.pending as proj (proj.projectId)}
+                                            <button
+                                                type="button"
+                                                class="project-pill project-pill-pending"
+                                                onclick={(e) => {
+                                                    e.stopPropagation();
+                                                    focusProjectInDrawer(proj.projectId);
+                                                }}
+                                                title="Queued move: {formatProjectLabel(proj)} will switch here on next open"
+                                            >
+                                                → {formatProjectLabel(proj)}
+                                            </button>
+                                        {/each}
+                                    </div>
+                                {/if}
                             </div>
                             <div class="commit-hash">
                                 {node.hash.slice(0, 8)}
@@ -556,6 +895,14 @@
                 ).length === 0}
             >
                 Merge into…
+            </button>
+            <button
+                class="ctx-item"
+                onclick={() => openMoveProjectsPrompt(contextMenu.node)}
+                role="menuitem"
+                disabled={doricoProjects.length === 0}
+            >
+                Move Dorico projects here…
             </button>
             <div class="ctx-divider"></div>
             <button
@@ -617,6 +964,45 @@
                     >
                 </div>
             </div>
+        {:else if subPrompt === "moveProjects"}
+            <!-- Move Dorico projects onto this version / branch -->
+            <div class="sub-prompt move-projects-prompt">
+                <div class="sub-prompt-label">
+                    Move Dorico projects to <em>{getBranchName(promptNode.branchId)}</em>
+                </div>
+                {#if headHashes.has(promptNode.hash)}
+                    <label class="move-mode-toggle">
+                        <input
+                            type="checkbox"
+                            bind:checked={movePromptUseBranchHead}
+                        />
+                        Track branch HEAD until opened
+                    </label>
+                {/if}
+                <div class="move-project-checklist">
+                    {#each doricoProjects as proj (proj.projectId)}
+                        <label class="move-project-option">
+                            <input
+                                type="checkbox"
+                                checked={movePromptSelected.has(proj.projectId)}
+                                onchange={() => toggleMovePromptProject(proj.projectId)}
+                            />
+                            <span>{formatProjectLabel(proj)}</span>
+                        </label>
+                    {/each}
+                </div>
+                <div class="sub-prompt-actions">
+                    <button
+                        class="sub-btn sub-btn-cancel"
+                        onclick={closeContextMenu}>Cancel</button
+                    >
+                    <button
+                        class="sub-btn sub-btn-ok"
+                        disabled={movePromptSelected.size === 0}
+                        onclick={submitMoveProjectsFromMenu}>Move</button
+                    >
+                </div>
+            </div>
         {:else if subPrompt === "delete"}
             <!-- Delete confirmation -->
             <div class="sub-prompt">
@@ -625,6 +1011,15 @@
                     no longer restore their exact Fiddle state. This cannot be
                     undone.
                 </div>
+                {#if deleteImpact.totalAffected > 0}
+                    <div class="delete-impact-warning">
+                        Referenced by {deleteImpact.totalAffected} Dorico project{deleteImpact.totalAffected === 1 ? "" : "s"}:
+                        {[
+                            ...deleteImpact.savedHere.map((p) => formatProjectLabel(p)),
+                            ...deleteImpact.pendingHere.map((p) => `${formatProjectLabel(p)} (pending)`),
+                        ].join(", ")}
+                    </div>
+                {/if}
                 <div class="sub-prompt-actions">
                     <button
                         class="sub-btn sub-btn-cancel"
@@ -902,5 +1297,290 @@
     }
     .sub-btn-danger:hover {
         background: #991b1b;
+    }
+
+    /* ── Dorico project pills & drawer ── */
+    .toolbar-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }
+    .projects-toggle-btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: rgba(56, 189, 248, 0.08);
+        border: 1px solid rgba(56, 189, 248, 0.25);
+        color: #bae6fd;
+        border-radius: 5px;
+        padding: 5px 10px;
+        font-size: 0.8rem;
+        font-weight: 500;
+        cursor: pointer;
+    }
+    .projects-toggle-btn:hover,
+    .projects-toggle-btn.active {
+        background: rgba(56, 189, 248, 0.18);
+        border-color: rgba(56, 189, 248, 0.5);
+    }
+    .pending-count-badge {
+        background: rgba(251, 191, 36, 0.2);
+        color: #fde68a;
+        border: 1px solid rgba(251, 191, 36, 0.4);
+        border-radius: 3px;
+        padding: 0 5px;
+        font-size: 0.7rem;
+        font-weight: 600;
+    }
+    .projects-drawer {
+        background: #0b1222;
+        border-bottom: 1px solid #1e293b;
+        padding: 12px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        max-height: 280px;
+        overflow: auto;
+    }
+    .projects-drawer-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+    }
+    .projects-drawer-title {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+    }
+    .projects-drawer-title strong {
+        font-size: 0.85rem;
+        color: #e2e8f0;
+    }
+    .projects-drawer-hint {
+        font-size: 0.74rem;
+        color: #94a3b8;
+    }
+    .bulk-move-bar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }
+    .select-all-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-size: 0.78rem;
+        color: #cbd5e1;
+        cursor: pointer;
+    }
+    .bulk-branch-select {
+        background: rgba(0, 0, 0, 0.35);
+        border: 1px solid rgba(255, 255, 255, 0.15);
+        color: #f8fafc;
+        border-radius: 4px;
+        padding: 4px 8px;
+        font-size: 0.8rem;
+    }
+    .projects-empty {
+        font-size: 0.8rem;
+        color: #94a3b8;
+        padding: 6px 0;
+    }
+    .projects-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+    }
+    .project-row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 6px 10px;
+        border-radius: 5px;
+        background: rgba(255, 255, 255, 0.03);
+        border: 1px solid rgba(255, 255, 255, 0.06);
+    }
+    .project-row-live {
+        border-color: rgba(74, 222, 128, 0.35);
+        background: rgba(74, 222, 128, 0.05);
+    }
+    .project-row-highlighted {
+        border-color: #38bdf8;
+        background: rgba(56, 189, 248, 0.12);
+    }
+    .project-main {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+    }
+    .project-name-line {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+    .live-dot,
+    .pill-live-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #4ade80;
+        flex: 0 0 auto;
+    }
+    .project-name {
+        font-size: 0.84rem;
+        font-weight: 600;
+        color: #f1f5f9;
+        cursor: text;
+    }
+    .project-rename-input {
+        background: rgba(0, 0, 0, 0.45);
+        border: 1px solid #38bdf8;
+        color: #f8fafc;
+        border-radius: 3px;
+        padding: 2px 6px;
+        font-size: 0.82rem;
+    }
+    .project-branch-tag {
+        font-size: 0.72rem;
+        color: #cbd5e1;
+        background: rgba(148, 163, 184, 0.14);
+        border: 1px solid rgba(148, 163, 184, 0.25);
+        border-radius: 3px;
+        padding: 1px 6px;
+    }
+    .project-short-hash {
+        font-family: monospace;
+        color: #94a3b8;
+        margin-left: 4px;
+    }
+    .project-pending-tag {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-size: 0.72rem;
+        color: #fde68a;
+        background: rgba(251, 191, 36, 0.14);
+        border: 1px dashed rgba(251, 191, 36, 0.5);
+        border-radius: 3px;
+        padding: 1px 6px;
+    }
+    .inline-link-btn {
+        background: none;
+        border: none;
+        color: inherit;
+        cursor: pointer;
+        font-weight: 700;
+        padding: 0 2px;
+    }
+    .project-path {
+        font-size: 0.72rem;
+        color: #64748b;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .project-meta {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex: 0 0 auto;
+    }
+    .project-seen {
+        font-size: 0.74rem;
+        color: #94a3b8;
+    }
+    .row-action-btn {
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.1);
+        color: #cbd5e1;
+        border-radius: 3px;
+        padding: 2px 7px;
+        font-size: 0.72rem;
+        cursor: pointer;
+    }
+    .row-action-btn:hover {
+        background: rgba(255, 255, 255, 0.12);
+        color: #f8fafc;
+    }
+    .row-action-danger:hover {
+        background: rgba(248, 113, 113, 0.18);
+        border-color: rgba(248, 113, 113, 0.4);
+        color: #fecaca;
+    }
+    .node-projects {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 5px;
+    }
+    .project-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-size: 0.71rem;
+        font-weight: 500;
+        color: #bae6fd;
+        background: rgba(56, 189, 248, 0.12);
+        border: 1px solid rgba(56, 189, 248, 0.3);
+        border-radius: 999px;
+        padding: 1px 8px;
+        cursor: pointer;
+        max-width: 180px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .project-pill:hover {
+        background: rgba(56, 189, 248, 0.24);
+    }
+    .project-pill-live {
+        border-color: rgba(74, 222, 128, 0.55);
+        color: #dcfce7;
+        background: rgba(74, 222, 128, 0.14);
+    }
+    .project-pill-pending {
+        color: #fde68a;
+        background: rgba(251, 191, 36, 0.1);
+        border: 1px dashed rgba(251, 191, 36, 0.5);
+    }
+    .move-projects-prompt {
+        min-width: 240px;
+    }
+    .move-mode-toggle {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 0.76rem;
+        color: #cbd5e1;
+        cursor: pointer;
+    }
+    .move-project-checklist {
+        max-height: 150px;
+        overflow: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 4px 0;
+    }
+    .move-project-option {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 0.8rem;
+        color: #e2e8f0;
+        cursor: pointer;
+    }
+    .delete-impact-warning {
+        font-size: 0.76rem;
+        color: #fde68a;
+        background: rgba(251, 191, 36, 0.12);
+        border: 1px solid rgba(251, 191, 36, 0.35);
+        border-radius: 4px;
+        padding: 6px 8px;
     }
 </style>

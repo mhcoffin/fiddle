@@ -33,6 +33,8 @@ public:
     std::string configVersion;
     std::string branchId;
     std::string versionId;
+    std::string projectId;
+    bool omitProjectId = false;
     std::string error;
   };
 
@@ -107,6 +109,11 @@ public:
     return versionId_;
   }
 
+  std::string getProjectId() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return projectId_;
+  }
+
   /// Set a callback for when connection state changes (called from relay
   /// thread).
   using ConnectionCallback = std::function<void(bool connected)>;
@@ -161,6 +168,7 @@ private:
   std::string configVersion_;
   std::string branchId_;
   std::string versionId_;
+  std::string projectId_;
 
   std::mutex saveRequestCallMutex_;
   std::mutex saveResponseMutex_;

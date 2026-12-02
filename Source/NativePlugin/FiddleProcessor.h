@@ -116,6 +116,7 @@ private:
   std::string configVersion_;
   std::string branchId_;
   std::string currentVersionId_;
+  std::string projectId_;
 
   // Shared memory audio consumer (pulls audio from FiddleServer)
   AudioConsumer audioConsumer_;

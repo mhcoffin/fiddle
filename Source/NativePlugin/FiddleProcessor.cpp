@@ -348,6 +348,7 @@ tresult PLUGIN_API FiddleProcessor::setState(IBStream *state) {
   configVersion_ = std::move(identity.configVersion);
   branchId_ = std::move(identity.branchId);
   currentVersionId_ = std::move(identity.versionId);
+  projectId_ = std::move(identity.projectId);
 
   // Push updated state to controller for UI display
   sendConfigToController();
@@ -368,6 +369,7 @@ tresult PLUGIN_API FiddleProcessor::getState(IBStream *state) {
   // commit any dirty state first, so the identity written below names the
   // exact version represented by this save. The request is local and bounded;
   // it never runs on the audio thread.
+  bool omitProjectIdForThisWrite = false;
   if (tcpRelay_) {
     const bool wasConnected = tcpRelay_->isConnected();
     tcpRelay_->activate();
@@ -379,6 +381,9 @@ tresult PLUGIN_API FiddleProcessor::getState(IBStream *state) {
       configVersion_ = saved.configVersion;
       branchId_ = saved.branchId;
       currentVersionId_ = saved.versionId;
+      omitProjectIdForThisWrite = saved.omitProjectId;
+      if (!saved.omitProjectId && !saved.projectId.empty())
+        projectId_ = saved.projectId;
       sendConfigToController();
       pluginLog("Dorico save captured Fiddle version: " +
                 currentVersionId_);
@@ -397,8 +402,9 @@ tresult PLUGIN_API FiddleProcessor::getState(IBStream *state) {
     state->write(&prog, sizeof(int32));
   }
 
-  const ProjectIdentityState identity{configPath_, configVersion_, branchId_,
-                                      currentVersionId_};
+  const ProjectIdentityState identity{
+      configPath_, configVersion_, branchId_, currentVersionId_,
+      omitProjectIdForThisWrite ? std::string() : projectId_};
   return writeProjectIdentity(
              [state](const void *source, std::size_t size) {
                return state->write(const_cast<void *>(source),
@@ -497,12 +503,15 @@ void FiddleProcessor::flushControlUpdates() {
     auto version = tcpRelay_->getConfigVersion();
     auto branchId = tcpRelay_->getBranchId();
     auto versionId = tcpRelay_->getVersionId();
+    auto projectId = tcpRelay_->getProjectId();
     if (!name.empty())
       configPath_ = std::move(name);
     if (!version.empty())
       configVersion_ = std::move(version);
     branchId_ = std::move(branchId);
     currentVersionId_ = std::move(versionId);
+    if (!projectId.empty())
+      projectId_ = std::move(projectId);
     sendConfigToController();
   }
 
@@ -558,18 +567,22 @@ void FiddleProcessor::sendConfigToController() {
 
 //----------------------------------------------------------------------
 void FiddleProcessor::announceConfigToServer() {
-  if (!tcpRelay_ || configPath_.empty())
+  if (!tcpRelay_)
     return;
 
   MidiEvent hello;
   hello.set_timestamp_samples(0);
-  hello.mutable_load_config()->set_config_path(configPath_);
-  hello.mutable_load_config()->set_config_version(configVersion_);
-  hello.mutable_load_config()->set_branch_id(branchId_);
-  hello.mutable_load_config()->set_version_id(currentVersionId_);
+  auto *load = hello.mutable_load_config();
+  load->set_config_path(configPath_);
+  load->set_config_version(configVersion_);
+  load->set_branch_id(branchId_);
+  load->set_version_id(currentVersionId_);
+  load->set_project_id(projectId_);
   tcpRelay_->pushMessage(hello);
 
-  pluginLog("Announced config to server: " + configPath_);
+  pluginLog("Announced config to server: " +
+            (configPath_.empty() ? std::string("<new project>") : configPath_) +
+            (projectId_.empty() ? std::string() : " (project " + projectId_ + ")"));
 }
 
 } // namespace fiddle

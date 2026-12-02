@@ -5,6 +5,7 @@
     import { applyMapUsage } from "./libraryMaps.js";
     import { dispatchCpp, onFromCpp } from "./ipc.js";
     import BranchSelector from "./BranchSelector.svelte";
+    import { formatProjectLabel } from "./doricoProjects.js";
     import AudioDiagnostics from "./AudioDiagnostics.svelte";
     import MetronomeWarning from "./MetronomeWarning.svelte";
     import TemplateStatusPill from "./TemplateStatusPill.svelte";
@@ -98,6 +99,15 @@
     let layerRefreshResult = $state("");
     let branches = $state([]);
     let currentBranch = $state("default");
+    let doricoProjectsState = $state({ activeProjectId: "", connected: false, projects: [] });
+    let activeDoricoProject = $derived.by(() => {
+        if (!doricoProjectsState.connected || !doricoProjectsState.activeProjectId) return null;
+        return (
+            doricoProjectsState.projects.find(
+                (p) => p.projectId === doricoProjectsState.activeProjectId,
+            ) || null
+        );
+    });
     let stripSize = $state(readStripSize(window.localStorage));
     let showLibraryBar = $state(readLibraryBarVisible(window.localStorage));
     let stripWidth = $derived(STRIP_SIZE_PRESETS[stripSize].width);
@@ -153,6 +163,16 @@
             branches = data;
         } catch (e) {
             console.error("[Mixer] setBranches error:", e);
+        }
+    });
+
+    onFromCpp("setDoricoProjects", (data) => {
+        if (data && typeof data === "object") {
+            doricoProjectsState = {
+                activeProjectId: data.activeProjectId || "",
+                connected: Boolean(data.connected),
+                projects: Array.isArray(data.projects) ? data.projects : [],
+            };
         }
     });
     onFromCpp("setCurrentBranch", (name) => {
@@ -1691,6 +1711,18 @@ groupMasters = Object.fromEntries((state.lockedChairIds || []).map(id => [id, { 
                 onCheckout={(id) => dispatchCpp("checkoutBranch", id)}
                 onCreateBranch={(name) => dispatchCpp("createBranch", name)}
             />
+            {#if activeDoricoProject}
+                <button
+                    class="dorico-project-pill"
+                    onclick={() => dispatchCpp("showView", "project-history")}
+                    title={activeDoricoProject.filePath
+                        ? `Connected Dorico project: ${activeDoricoProject.filePath} (click to open Project History)`
+                        : "Connected Dorico project (click to open Project History)"}
+                >
+                    <span class="dorico-project-dot" aria-hidden="true"></span>
+                    <span class="dorico-project-name">{formatProjectLabel(activeDoricoProject)}</span>
+                </button>
+            {/if}
             <button class="toolbar-btn" disabled={!undoState.canUndo}
                 title={undoState.undoDescription ? `Undo: ${undoState.undoDescription}` : "Nothing to undo"}
                 onclick={() => dispatchCpp("undo")}>Undo</button>
@@ -2177,6 +2209,37 @@ groupMasters = Object.fromEntries((state.lockedChairIds || []).map(id => [id, { 
         align-items: center;
         gap: 8px;
         min-width: 0;
+    }
+    .dorico-project-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        max-width: 220px;
+        padding: 4px 9px;
+        border-radius: 4px;
+        border: 1px solid rgba(56, 189, 248, 0.28);
+        background: rgba(56, 189, 248, 0.08);
+        color: #bae6fd;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background 0.15s, border-color 0.15s;
+    }
+    .dorico-project-pill:hover {
+        background: rgba(56, 189, 248, 0.16);
+        border-color: rgba(56, 189, 248, 0.45);
+    }
+    .dorico-project-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: #4ade80;
+        flex: 0 0 auto;
+    }
+    .dorico-project-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
     }
     .selection-badge {
         font-size: 0.7rem;
